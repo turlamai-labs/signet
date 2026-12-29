@@ -8,10 +8,11 @@
 ;; contract: an ID token issued by this flow validates through
 ;; oidc-client's own validator with the nonce bound.
 
-(require rackunit racket/file racket/string racket/list json
+(require rackunit racket/string racket/list json
          (only-in web-server/http response-code)
          (prefix-in f: "../signet/flow.rkt")
          (prefix-in st: "../signet/store.rkt")
+         "../signet/private/tmp.rkt"
          (prefix-in pw: "../signet/password.rkt")
          (prefix-in tok: "../signet/tokens.rkt")
          (prefix-in cd: "../signet/codes.rkt")
@@ -47,15 +48,10 @@
   (for/list ([p (in-list params)])
     (if (string=? (car p) key) (cons key value) p)))
 
-;; Fresh throwaway database under /tmp (the store-test precedent:
-;; sqlite journal files are path-based, so the file must stay put
-;; while the connection lives; the name is unique per call).
-(define store-counter 0)
+;; A fresh throwaway database per world (unique name under the system
+;; temporary directory, so the suite runs on every host platform).
 (define (fresh-store!)
-  (set! store-counter (add1 store-counter))
-  (st:open-store!
-   (format "/tmp/signet-flow-test-~a-~a.db"
-           (current-inexact-milliseconds) store-counter)))
+  (st:open-store! (fresh-db-path "signet-flow-test")))
 
 ;; A world with one registered client and one account; the account is
 ;; code-only unless a password is wanted. Low PBKDF2 iterations keep

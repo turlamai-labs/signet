@@ -12,11 +12,10 @@
 (define verifier "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
 (define challenge "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
 
-;; A throwaway database (sqlite journals are path-based; the file
-;; stays while the connection lives and is removed at the end).
-(define db
-  (format "/tmp/signet-quickstart-~a.db"
-          (current-inexact-milliseconds)))
+;; A throwaway database under the system temporary directory (sqlite
+;; journals are path-based; the file stays while the connection lives
+;; and is removed at the end).
+(define db (path->string (make-temporary-file "signet-quickstart-~a.db")))
 (define store (s:open-store! db))
 
 (s:store-client-add! store "demo-app"

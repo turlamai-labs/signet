@@ -8,13 +8,10 @@
 
 (require rackunit racket/list
          (prefix-in c: "../signet/codes.rkt")
-         (prefix-in s: "../signet/store.rkt"))
+         (prefix-in s: "../signet/store.rkt")
+         "../signet/private/tmp.rkt")
 
-(for ([f (in-list '("/tmp/signet-codes-test.db"
-                    "/tmp/signet-codes-test.db-wal"
-                    "/tmp/signet-codes-test.db-shm"))])
-  (with-handlers ([exn:fail? (lambda (e) (void))]) (delete-file f)))
-(define st (s:open-store! "/tmp/signet-codes-test.db"))
+(define st (s:open-store! (fresh-db-path "signet-codes-test")))
 (define id (s:store-account-add! st "codes@example.com" "h"))
 (define throttle-key (format "code:~a" id))
 (define (reset-throttle!) (s:store-throttle-reset! st throttle-key))

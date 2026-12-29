@@ -12,6 +12,7 @@
          (prefix-in st: "../signet/store.rkt")
          (prefix-in pw: "../signet/password.rkt")
          (prefix-in tok: "../signet/tokens.rkt")
+         "../signet/private/tmp.rkt"
          (prefix-in jose: jose))
 
 ;; Response bodies ride the output writer; headers are a plain list.
@@ -43,10 +44,12 @@
 
 ;; --- configuration ----------------------------------------------------
 
+(define svc-db (fresh-db-path "signet-svc-test"))
+
 (define fake-env
-  '(("SIGNET_ISSUER" . "https://id.example.com")
+  `(("SIGNET_ISSUER" . "https://id.example.com")
     ("SIGNET_PORT" . "9111")
-    ("SIGNET_DB" . "/tmp/signet-svc-test.db")
+    ("SIGNET_DB" . ,svc-db)
     ("SIGNET_SMTP_HOST" . "smtp.resend.example")
     ("SIGNET_SMTP_USER" . "resend-user")
     ("SIGNET_SMTP_PASS" . "resend-pass")))
@@ -66,10 +69,6 @@
 
 ;; --- context: persisted signing keys survive restarts ----------------
 
-(for ([f (in-list '("/tmp/signet-svc-test.db"
-                    "/tmp/signet-svc-test.db-wal"
-                    "/tmp/signet-svc-test.db-shm"))])
-  (with-handlers ([exn:fail? (lambda (e) (void))]) (delete-file f)))
 (define sent-count 0)
 (define ctx1
   (svc:make-context cfg

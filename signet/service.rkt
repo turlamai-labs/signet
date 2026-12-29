@@ -64,7 +64,9 @@
   (config
    (or (getenv "SIGNET_ISSUER") "http://localhost:8666")
    (num "SIGNET_PORT" 8666)
-   (or (getenv "SIGNET_DB") "/tmp/signet-service.db")
+   (or (getenv "SIGNET_DB")
+       (path->string (build-path (find-system-path 'temp-dir)
+                                 "signet-service.db")))
    (getenv "SIGNET_SMTP_HOST")
    (num "SIGNET_SMTP_PORT" 465)
    (getenv "SIGNET_SMTP_USER")
