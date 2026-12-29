@@ -1,0 +1,35 @@
+# signet
+
+## 定位
+
+家族身份提供方（IdP）：原生说「账号 → 权利 → 设备 Key」的语言，对外挂 OIDC 门面（授权码 + PKCE 优先）。jose#1 决策的第三件——不自建协议，OIDC 语义严格照抄规范；家族新产品一律走 oidc-client 对接，禁止直连内部 API。替换 Casdoor 的迁移序列按 jose#1 执行（用户数≈0 窗口直迁、Casdoor 保留约 1 个月作回滚）。
+
+## MVP 范围（第一生产切片）
+
+1. **账号**：邮箱 + 密码 + 验证码注册（Resend 中继）、密码重置、账号锁定/防爆破、审计事件表。
+2. **凭证**：PBKDF2-HMAC-SHA256（纯 Racket，jose 原语，OWASP 迭代量）密码哈希；常量时间比较。
+3. **OIDC 门面**：discovery 文档、授权端点（登录页 + PKCE S256 强制）、token 端点（EdDSA 签发 ID token，jose ed25519）、JWKS 端点（kid 轮换窗口）、logout。
+4. **存储**：SQLite（家族先例：casdoor/commerce 同款），schema 带版本表。
+5. **运维**：单 systemd 服务、结构化日志、密钥从本地受控文件读（不进仓）。
+
+## 后置（不阻塞 casdoor 替换）
+
+- device flow、client credentials（signet 自举 CLI 需要）
+- passkey/WebAuthn（二期）
+- PAT/设备 Key 全生命周期（家族模型核心，MVP 后紧随）
+- 短信、微信（资质门控，jose#1 三期条款）
+
+## 硬门禁（生产前不砍）
+
+1. OpenID 认证测试套件全绿（对 OIDC 门面）
+2. 侧信道清单进 CI（常量时间、时序、日志泄露）
+3. 外部密码学审计至少一轮（含 jose）
+4. 一致性不是自评：RFC 7636/7519/8032 向量复用 jose/oidc-client 的门禁
+
+## 设计不变式（进 AGENTS.md）
+
+- 验证路径零网络零隐式状态；网络只在显式操作（发码、token 端点）
+- 密码哈希默认强参数，弱参数必须显式声明并留审计
+- 令牌签名默认 EdDSA（Ed25519）；RS 系列按互操作需要加
+- 错误一律结构化（problem symbol），认证失败对外统一口径（不泄露「邮箱已注册」）
+- 防爆破：按账号 + 按 IP 双轨计数，锁定窗口与解锁走审计

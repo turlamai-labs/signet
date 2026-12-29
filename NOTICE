@@ -1,0 +1,31 @@
+signet
+Copyright 2026 turlamai
+
+This product includes software developed by turlamai and is licensed
+under the Apache License, Version 2.0 (see LICENSE).
+
+Specification provenance
+========================
+
+The base64url codec implements RFC 4648 section 5 ("The Base16, Base32,
+and Base64 Data Encodings") as constrained by RFC 7515 section 2
+("JSON Web Signature"), both published by the IETF and available at
+https://www.rfc-editor.org/. No IETF text is included in this
+repository; test vectors exercised by jose-test/base64url.rkt are
+recomputed independently from the published specifications.
+
+Later slices will follow the same provenance discipline for RFC 7515
+(JWS), RFC 7516 (JWE) and RFC 7517 (JWK), with Wycheproof-derived
+vectors attributed in this file when they are added (ed25519 NOTICE
+precedent).
+
+0.2 provenance additions
+========================
+
+jose-test/data/rfc7515.rkt carries RFC 7515 appendix A.1/A.2 test
+vectors extracted from https://www.rfc-editor.org/rfc/rfc7515.txt
+(IETF Trust BSD-3c license) by concatenating the RFC's wrapped display
+lines. jose-test/sha2.rkt pins FIPS 180-4 canonical vectors and
+re-establishes independence via openssl cross-checks at test time.
+jose-test/hmac.rkt pins RFC 4231 case 1, openssl-verified. No IETF or
+NIST text is included beyond those test values.

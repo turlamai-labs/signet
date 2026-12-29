@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    paths-ignore: ["README.md", "README.zh-CN.md"]
+    branches: [main]
+  pull_request:
+    paths-ignore: ["README.md", "README.zh-CN.md"]
+
+permissions:
+  contents: read
+
+concurrency:
+  # Each main commit needs its own CI result. GitHub also replaces queued runs
+  # within a shared group, even with cancel-in-progress: false. Use run_id for
+  # non-PR events, and cancel only superseded runs of the same PR.
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Racket ${{ matrix.racket }} on ${{ matrix.os.name }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # Job-level names may read `matrix` but not `runner`; keep a plain
+        # label next to the runner labels so the check name stays readable.
+        os:
+          - { name: linux, runner: ubuntu-latest }
+          - { name: macos, runner: macos-15 }
+          - { name: windows, runner: windows-latest }
+        racket: ["9.0", "9.3"]
+    runs-on: ${{ matrix.os.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: Bogdanp/setup-racket@2466913449df77df2bad149d1f2fc4e1ea4795dd # v1.15
+        with:
+          version: ${{ matrix.racket }}
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+          distribution: full
+          variant: CS
+
+      - name: Install jose dependency
+        shell: bash
+        run: |
+          # jose 0.3 (EdDSA + digests) from git until the catalog
+          # snapshot catches up; version floor is enforced by info.rkt.
+          raco pkg install --auto --no-docs https://github.com/turlamai-labs/jose.git
+      - name: Install package
+        shell: bash
+        run: |
+          # A cancelled job can leave the package linked in the runner's user
+          # scope (infra-check#16), and a second link then fails.
+          for scope in installation user; do
+            raco pkg uninstall --force --batch --no-setup --scope "$scope" signet 2>/dev/null || true
+          done
+          raco pkg install --auto --no-docs --name signet --link
+      - name: Test
+        run: raco test -p signet
+      - name: Run committed quickstart
+        run: racket examples/signet-quickstart.rkt
+      - name: Build documentation
+        # Documentation is platform independent; retain Racket 9.0 + 9.3 checks.
+        if: runner.os == 'Linux'
+        run: raco setup --doc-index --check-pkg-deps --pkgs signet

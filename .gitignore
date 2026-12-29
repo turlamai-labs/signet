@@ -1,0 +1,5 @@
+compiled/
+*.zo
+*.db
+*.db-wal
+*.db-shm
