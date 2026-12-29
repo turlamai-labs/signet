@@ -24,7 +24,8 @@
    (->* (store:store? exact-nonnegative-integer? string? string?)
         (#:now exact-nonnegative-integer?)
         boolean?)]
-  [code->hash (-> string? string? string?)]))
+  [code->hash (-> string? string? string?)]
+  [sha256-hex (-> string? string?)]))
 
 ;; Codes live five minutes; at most three sends per account per hour
 ;; (brute-force ceiling: 3 codes x 10^6 space inside the lockout
@@ -36,10 +37,12 @@
 ;; salt is the account's email (stable, not secret — the code itself
 ;; is the secret and lives minutes).
 (define (code->hash code salt)
-  (bytes->hex
-   (jose:sha256
-    (bytes-append (string->bytes/utf-8 (string-trim code))
-                  (string->bytes/utf-8 salt)))))
+  (sha256-hex (string-append (string-trim code) salt)))
+
+;; Plain hex sha256 for callers hashing other one-time values
+;; (authorization codes, access tokens, client secrets).
+(define (sha256-hex s)
+  (bytes->hex (jose:sha256 (string->bytes/utf-8 s))))
 
 (define (bytes->hex b)
   (apply string-append

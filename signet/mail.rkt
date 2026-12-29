@@ -21,6 +21,7 @@
    (->* (mail-sender? string? string? string?)
         (#:send mail-send/c)
         any)]
+  [default-send mail-send/c]
   [mail-send/c contract?]))
 
 (struct mail-sender (host port username password hostname))

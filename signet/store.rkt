@@ -8,6 +8,7 @@
 ;; precedent runs one process per database).
 
 (require racket/contract racket/string
+         (prefix-in jose: jose)
          db)
 
 (provide
@@ -45,12 +46,37 @@
   [store-audit-add!
    (-> store? string? (or/c exact-nonnegative-integer? #f) (or/c string? #f) void?)]
   [store-client-add!
-   (-> store? string? (listof string?) void?)]
+   (->* (store? string? (listof string?)) (#:secret (or/c string? #f)) void?)]
   [store-client-lookup
    (-> store? string? (or/c client? #f))]
   [client? (-> any/c boolean?)]
   [client-id (-> client? string?)]
-  [client-redirect-uris (-> client? (listof string?))]))
+  [client-redirect-uris (-> client? (listof string?))]
+  [client-secret-hash (-> client? (or/c string? #f))]
+  [store-auth-code-add!
+   (-> store? exact-nonnegative-integer? string? string? string?
+       (or/c string? #f) string? string? exact-nonnegative-integer?
+       exact-nonnegative-integer? string? void?)]
+  [store-auth-code-consume!
+   (-> store? string? string? exact-nonnegative-integer?
+       (or/c auth-code? #f))]
+  [store-access-token-add!
+   (-> store? string? exact-nonnegative-integer? string? string?
+       exact-nonnegative-integer? void?)]
+  [store-access-token-lookup
+   (-> store? string? exact-nonnegative-integer? (or/c access-token? #f))]
+  [auth-code? (-> any/c boolean?)]
+  [auth-code-account-id (-> auth-code? exact-nonnegative-integer?)]
+  [auth-code-redirect-uri (-> auth-code? string?)]
+  [auth-code-scope (-> auth-code? string?)]
+  [auth-code-nonce (-> auth-code? (or/c string? #f))]
+  [auth-code-challenge (-> auth-code? string?)]
+  [auth-code-method (-> auth-code? string?)]
+  [auth-code-auth-time (-> auth-code? exact-nonnegative-integer?)]
+  [access-token? (-> any/c boolean?)]
+  [access-token-account-id (-> access-token? exact-nonnegative-integer?)]
+  [access-token-client-id (-> access-token? string?)]
+  [access-token-scope (-> access-token? string?)]))
 
 ;; --- schema -----------------------------------------------------------
 
@@ -65,7 +91,7 @@
        password_hash TEXT,
        disabled INTEGER NOT NULL DEFAULT 0,
        created_at INTEGER NOT NULL)"
-    ;; purpose: signup | reset ; code stored hashed (sha256 of code+salt)
+    ;; purpose: signup | reset | login ; code stored hashed (sha256 of code+salt)
     "CREATE TABLE IF NOT EXISTS email_code (
        id INTEGER PRIMARY KEY AUTOINCREMENT,
        account_id INTEGER NOT NULL REFERENCES account(id),
@@ -87,12 +113,49 @@
        detail TEXT)"
     "CREATE TABLE IF NOT EXISTS client (
        client_id TEXT PRIMARY KEY,
-       redirect_uris TEXT NOT NULL)"
+       redirect_uris TEXT NOT NULL,
+       client_secret_hash TEXT)"
     "CREATE INDEX IF NOT EXISTS email_code_account ON email_code(account_id)"))
+
+;; Schema v2 adds the authorization-code-flow tables. Additive only:
+;; v1 rows stay valid, and both statement lists are idempotent, so a
+;; v1 database migrates by opening it once with this version.
+(define schema-v2
+  '("INSERT OR IGNORE INTO schema_version (version) VALUES (2)"
+    ;; One-time authorization codes, stored hashed like email codes
+    ;; (sha256 of code + client_id); the code itself never rests.
+    "CREATE TABLE IF NOT EXISTS auth_code (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       code_hash TEXT NOT NULL,
+       account_id INTEGER NOT NULL REFERENCES account(id),
+       client_id TEXT NOT NULL,
+       redirect_uri TEXT NOT NULL,
+       scope TEXT NOT NULL,
+       nonce TEXT,
+       code_challenge TEXT NOT NULL,
+       code_challenge_method TEXT NOT NULL,
+       auth_time INTEGER NOT NULL,
+       expires_at INTEGER NOT NULL,
+       used_at INTEGER,
+       created_at INTEGER NOT NULL)"
+    ;; Opaque bearer access tokens, stored hashed; the token itself
+    ;; never rests. Purge of expired rows is a service-layer job.
+    "CREATE TABLE IF NOT EXISTS access_token (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       token_hash TEXT NOT NULL UNIQUE,
+       account_id INTEGER NOT NULL REFERENCES account(id),
+       client_id TEXT NOT NULL,
+       scope TEXT NOT NULL,
+       expires_at INTEGER NOT NULL,
+       created_at INTEGER NOT NULL)"
+    "CREATE INDEX IF NOT EXISTS auth_code_hash ON auth_code(code_hash)"
+    "CREATE INDEX IF NOT EXISTS access_token_hash ON access_token(token_hash)"))
 
 (struct store (db sema))
 (struct account (id email email-verified password-hash disabled))
-(struct client (id redirect-uris))
+(struct client (id redirect-uris secret-hash))
+(struct auth-code (account-id redirect-uri scope nonce challenge method auth-time))
+(struct access-token (account-id client-id scope))
 
 ;; Predicates over the stored booleans (the struct accessors carry
 ;; the raw 0/1-converted booleans; these name the intent).
@@ -108,9 +171,19 @@
     (query-exec db "PRAGMA journal_mode=WAL"))
   (for ([stmt (in-list schema-v1)])
     (query-exec db stmt))
+  ;; v1 databases created before the secret column existed need the
+  ;; column added; fresh databases already have it from schema-v1's
+  ;; CREATE (which IF NOT EXISTS skips).
+  (unless (member "client_secret_hash"
+                  (for/list ([col (in-list
+                                   (query-rows db "PRAGMA table_info(client)"))])
+                    (vector-ref col 1)))
+    (query-exec db "ALTER TABLE client ADD COLUMN client_secret_hash TEXT"))
+  (for ([stmt (in-list schema-v2)])
+    (query-exec db stmt))
   (define version
     (query-value db "SELECT MAX(version) FROM schema_version"))
-  (unless (= version 1)
+  (unless (= version 2)
     (error 'open-store! "unsupported store schema version ~a" version))
   (store db (make-semaphore 1)))
 
@@ -234,14 +307,94 @@
 
 ;; --- clients ----------------------------------------------------------
 
-(define (store-client-add! st client-id redirect-uris)
-  (exec st "INSERT INTO client (client_id, redirect_uris) VALUES (?, ?)"
-        client-id (string-join redirect-uris " ")))
+;; Confidential clients carry a server-generated high-entropy secret;
+;; only its sha256 hex rests here (no salt needed at that entropy).
+(define (store-client-add! st client-id redirect-uris #:secret [secret #f])
+  (exec st "INSERT INTO client (client_id, redirect_uris, client_secret_hash)
+            VALUES (?, ?, ?)"
+        client-id (string-join redirect-uris " ")
+        (or (and secret (client-secret->hash secret)) sql-null)))
+
+(define (client-secret->hash secret)
+  (apply string-append
+         (for/list ([b (in-bytes (jose:sha256 (string->bytes/utf-8 secret)))])
+           (define h (number->string b 16))
+           (if (= 1 (string-length h)) (string-append "0" h) h))))
 
 (define (store-client-lookup st client-id)
   (define row
-    (one st "SELECT client_id, redirect_uris FROM client WHERE client_id = ?"
+    (one st "SELECT client_id, redirect_uris, client_secret_hash
+              FROM client WHERE client_id = ?"
          client-id))
   (and row
        (client (vector-ref row 0)
-               (string-split (vector-ref row 1) " "))))
+               (string-split (vector-ref row 1) " ")
+               (if (sql-null? (vector-ref row 2))
+                   #f
+                   (vector-ref row 2)))))
+
+;; --- authorization codes ---------------------------------------------
+
+(define (store-auth-code-add! st account-id client-id redirect-uri scope
+                              nonce challenge method auth-time expires-at
+                              code-hash)
+  (exec st "INSERT INTO auth_code (code_hash, account_id, client_id,
+                                    redirect_uri, scope, nonce,
+                                    code_challenge, code_challenge_method,
+                                    auth_time, expires_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        code-hash account-id client-id redirect-uri scope
+        (or nonce sql-null) challenge method auth-time expires-at
+        (current-seconds)))
+
+;; Atomic single spend, the email-code pattern: select the newest
+;; matching live row, then flip it with a conditional UPDATE whose
+;; change count decides the outcome (concurrent redemptions cannot
+;; both win).
+(define (store-auth-code-consume! st code-hash client-id now)
+  (call/store
+   st
+   (lambda ()
+     (define row
+       (query-maybe-row
+        (store-db st)
+        "SELECT id, account_id, redirect_uri, scope, nonce,
+                code_challenge, code_challenge_method, auth_time
+           FROM auth_code
+          WHERE code_hash = ? AND client_id = ?
+            AND used_at IS NULL AND expires_at > ?
+          ORDER BY id DESC LIMIT 1"
+        code-hash client-id now))
+     (cond
+       [(not row) #f]
+       [else
+        (query-exec (store-db st)
+                    "UPDATE auth_code SET used_at = ?
+                      WHERE id = ? AND used_at IS NULL"
+                    now (vector-ref row 0))
+        (and (= 1 (query-value (store-db st) "SELECT changes()"))
+             (auth-code (vector-ref row 1)
+                        (vector-ref row 2)
+                        (vector-ref row 3)
+                        (if (sql-null? (vector-ref row 4)) #f (vector-ref row 4))
+                        (vector-ref row 5)
+                        (vector-ref row 6)
+                        (vector-ref row 7)))]))))
+
+;; --- access tokens ----------------------------------------------------
+
+(define (store-access-token-add! st token-hash account-id client-id scope
+                                expires-at)
+  (exec st "INSERT INTO access_token (token_hash, account_id, client_id,
+                                      scope, expires_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)"
+        token-hash account-id client-id scope expires-at (current-seconds)))
+
+(define (store-access-token-lookup st token-hash now)
+  (define row
+    (one st "SELECT account_id, client_id, scope FROM access_token
+              WHERE token_hash = ? AND expires_at > ?"
+         token-hash now))
+  (and row (access-token (vector-ref row 0)
+                         (vector-ref row 1)
+                         (vector-ref row 2))))
