@@ -11,7 +11,8 @@
 ;; short-circuit) and total: wrong passwords and malformed stored
 ;; hashes both answer #f.
 
-(require racket/contract racket/list racket/random racket/string)
+(require racket/contract racket/list racket/random racket/string
+         (prefix-in ffi: ffi/unsafe))
 
 (require (prefix-in jose: jose))
 
@@ -27,7 +28,9 @@
   [password-hash-iterations (-> password-hash? exact-positive-integer?)]
   [password-hash-outdated? (-> password-hash? boolean?)]
   [password-hash-encode (-> password-hash? string?)]
-  [password-hash-parse (-> string? (or/c password-hash? #f))]))
+  [password-hash-parse (-> string? (or/c password-hash? #f))]
+  [current-pbkdf2-backend (parameter/c (or/c 'auto 'pure 'libcrypto))]
+  [libcrypto-pbkdf2-available? (-> boolean?)]))
 
 ;; OWASP password-storage cheat sheet (PBKDF2-HMAC-SHA256, 2024).
 (define default-pbkdf2-iterations 600000)
@@ -43,21 +46,8 @@
   (< (pbkdf2-hash-iterations h) default-pbkdf2-iterations))
 
 ;; RFC 8018 section 5.2: F(P, S, c, i) = HMAC(P, S || INT(i)),
-;; DK = T1 || T2 || ... truncated to dkLen bytes.
-(define (pbkdf2-dk password salt iterations dk-len)
-  (define blocks (ceiling (/ dk-len 32)))
-  (define out
-    (apply bytes-append
-           (for/list ([i (in-range 1 (add1 blocks))])
-             (define u
-               (jose:hmac-sha256 password
-                                 (bytes-append salt (uint32 i))))
-             (define t u)
-             (for ([_ (in-range (sub1 iterations))])
-               (set! u (jose:hmac-sha256 password u))
-               (set! t (bytes-xor t u)))
-             t)))
-  (subbytes out 0 dk-len))
+;; DK = T1 || T2 || ... truncated to dkLen bytes. The implementation
+;; moved below the accelerator block; both share uint32/bytes-xor.
 
 (define (uint32 i)
   (bytes (bitwise-and (arithmetic-shift i -24) 255)
@@ -120,7 +110,75 @@
                           (bytes-length expected))])
          (bytes=-safe? actual expected))))
 
+;; --- accelerator ------------------------------------------------------
+
+;; jose's pure-Racket PBKDF2 is the normative implementation and the
+;; audit surface, but its cost (~13.5 s at the 600k default; signet
+;; issue #1) is not an interactive login. libcrypto's
+;; PKCS5_PBKDF2_HMAC is the accelerator: same KDF, same digest,
+;; byte-identical output pinned by vectors and cross-backend tests.
+;; The library resolves at module load; when it cannot (locked-down
+;; host, exotic platform), every call silently stays pure.
+(define current-pbkdf2-backend (make-parameter 'auto))
+
+(define libcrypto-pbkdf2
+  (with-handlers ([exn:fail? (lambda (e) #f)])
+    (define lib (ffi:ffi-lib "libcrypto" '("3" "1.1" #f)))
+    (ffi:get-ffi-obj "PKCS5_PBKDF2_HMAC" lib
+                     (ffi:_fun ffi:_bytes ffi:_int ffi:_bytes ffi:_int
+                               ffi:_int ffi:_pointer ffi:_int ffi:_bytes
+                               ffi:-> ffi:_int))))
+
+(define (libcrypto-pbkdf2-available?) (and libcrypto-pbkdf2 #t))
+
+(define (libcrypto-pbkdf2-dk password salt iterations dk-len)
+  ;; password arrives as bytes (hash-password encodes once).
+  (define out (make-bytes dk-len))
+  (and (= 1 (libcrypto-pbkdf2
+             password (bytes-length password)
+             salt (bytes-length salt) iterations
+             (libcrypto-evp-sha256) dk-len out))
+       out))
+
+;; EVP_sha256 is a function returning the method pointer; resolve it
+;; once alongside the KDF.
+(define libcrypto-evp-sha256
+  (with-handlers ([exn:fail? (lambda (e) #f)])
+    (ffi:get-ffi-obj "EVP_sha256" (ffi:ffi-lib "libcrypto" '("3" "1.1" #f))
+                     (ffi:_fun ffi:-> ffi:_pointer))))
+
+;; Dispatch: explicit choice wins; 'auto uses the accelerator when it
+;; resolved, pure Racket otherwise. Unknown backends fall back to
+;; pure (never fail closed on a configuration typo at login time).
+(define (pbkdf2-dk password salt iterations dk-len)
+  (case (current-pbkdf2-backend)
+    [(libcrypto)
+     (or (and libcrypto-pbkdf2 libcrypto-evp-sha256
+              (libcrypto-pbkdf2-dk password salt iterations dk-len))
+         (pure-pbkdf2-dk password salt iterations dk-len))]
+    [(pure) (pure-pbkdf2-dk password salt iterations dk-len)]
+    [else
+     (or (and libcrypto-pbkdf2 libcrypto-evp-sha256
+              (libcrypto-pbkdf2-dk password salt iterations dk-len))
+         (pure-pbkdf2-dk password salt iterations dk-len))]))
+
+;; The pure implementation, verbatim under its new name.
+(define (pure-pbkdf2-dk password salt iterations dk-len)
+  (define blocks (ceiling (/ dk-len 32)))
+  (define out
+    (apply bytes-append
+           (for/list ([i (in-range 1 (add1 blocks))])
+             (define u
+               (jose:hmac-sha256 password
+                                 (bytes-append salt (uint32 i))))
+             (define t u)
+             (for ([_ (in-range (sub1 iterations))])
+               (set! u (jose:hmac-sha256 password u))
+               (set! t (bytes-xor t u)))
+             t)))
+  (subbytes out 0 dk-len))
+
 ;; Internal submodule: raw PBKDF2 for test vectors (jose sha2
 ;; precedent). Not part of the public surface.
 (module+ internal
-  (provide pbkdf2-dk))
+  (provide pbkdf2-dk pure-pbkdf2-dk))
