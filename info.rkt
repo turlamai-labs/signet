@@ -11,5 +11,6 @@
 ;; deps (jose/oidc-client precedent). sqlite comes in via db-lib +
 ;; sqlite-table.
 (define deps '(["base" #:version "9.0"] "net-lib" "db-lib" "rackunit-lib"
+               "web-server-lib"
                ["jose" #:version "0.3"] ["oidc-client" #:version "0.4"]))
 (define build-deps '("racket-doc" "scribble-lib"))

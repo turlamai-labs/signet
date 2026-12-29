@@ -73,6 +73,9 @@
   [auth-code-challenge (-> auth-code? string?)]
   [auth-code-method (-> auth-code? string?)]
   [auth-code-auth-time (-> auth-code? exact-nonnegative-integer?)]
+  [store-signing-key-add!
+   (-> store? string? string? void?)]
+  [store-signing-keys (-> store? (listof (cons/c string? string?)))]
   [access-token? (-> any/c boolean?)]
   [access-token-account-id (-> access-token? exact-nonnegative-integer?)]
   [access-token-client-id (-> access-token? string?)]
@@ -151,6 +154,17 @@
     "CREATE INDEX IF NOT EXISTS auth_code_hash ON auth_code(code_hash)"
     "CREATE INDEX IF NOT EXISTS access_token_hash ON access_token(token_hash)"))
 
+;; Schema v3 persists the Ed25519 signing keyring seeds so tokens stay
+;; valid across restarts; the database's file permissions guard the
+;; seeds the way they already guard password hashes.
+(define schema-v3
+  '("INSERT OR IGNORE INTO schema_version (version) VALUES (3)"
+    "CREATE TABLE IF NOT EXISTS signing_key (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       kid TEXT NOT NULL UNIQUE,
+       seed TEXT NOT NULL,
+       created_at INTEGER NOT NULL)"))
+
 (struct store (db sema))
 (struct account (id email email-verified password-hash disabled))
 (struct client (id redirect-uris secret-hash))
@@ -181,9 +195,11 @@
     (query-exec db "ALTER TABLE client ADD COLUMN client_secret_hash TEXT"))
   (for ([stmt (in-list schema-v2)])
     (query-exec db stmt))
+  (for ([stmt (in-list schema-v3)])
+    (query-exec db stmt))
   (define version
     (query-value db "SELECT MAX(version) FROM schema_version"))
-  (unless (= version 2)
+  (unless (= version 3)
     (error 'open-store! "unsupported store schema version ~a" version))
   (store db (make-semaphore 1)))
 
@@ -398,3 +414,20 @@
   (and row (access-token (vector-ref row 0)
                          (vector-ref row 1)
                          (vector-ref row 2))))
+
+;; --- signing keys -----------------------------------------------------
+
+;; Newest first: the service builds the ring so the first key signs
+;; and the rest keep verifying (tokens.rkt rotation window).
+(define (store-signing-keys st)
+  (for/list ([row (in-list
+                   (call/store
+                    st
+                    (lambda ()
+                      (query-rows (store-db st)
+                                  "SELECT kid, seed FROM signing_key ORDER BY id DESC"))))])
+    (cons (vector-ref row 0) (vector-ref row 1))))
+
+(define (store-signing-key-add! st kid seed)
+  (exec st "INSERT INTO signing_key (kid, seed, created_at) VALUES (?, ?, ?)"
+        kid seed (current-seconds)))

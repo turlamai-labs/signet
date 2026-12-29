@@ -415,9 +415,7 @@
   ;; The authorize error page renders the vocabulary, not a redirect.
   (check-equal?
    (response-code
-    (h:authorize-error-page
-     (f:authorize-request-validate
-      store (replace-param base-params "scope" "email"))))
+    (h:authorize-error-page "invalid_scope" "scope must include openid"))
    400))
 
 ;; --- confidential client authentication -------------------------------

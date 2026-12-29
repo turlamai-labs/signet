@@ -26,7 +26,7 @@
    (->* (string? string?) (#:error (or/c symbol? #f)) response?)]
   [login-form-html
    (->* (string? string?) (#:error (or/c symbol? #f)) string?)]
-  [authorize-error-page (-> flow:authorize-failure? response?)]
+  [authorize-error-page (-> string? string? response?)]
   [token-success-response
    (-> string? string? exact-positive-integer? string? response?)]
   [token-success-document
@@ -185,7 +185,7 @@
 
 ;; RFC 6749 section 4.1.2.1: an invalid client/redirect renders an
 ;; error page; a validated redirect carries the error back instead.
-(define (authorize-error-page failure)
+(define (authorize-error-page error description)
   (response/full
    400 #"Bad Request" (current-seconds)
    #"text/html; charset=utf-8"
@@ -196,8 +196,7 @@
       "<!DOCTYPE html>\n<html lang=\"zh\"><head><meta charset=\"utf-8\">"
       "<title>signet 授权失败</title></head><body>"
       "<h1>授权请求无效</h1>"
-      "<p>" (flow:authorize-failure-error failure) ": "
-      (flow:authorize-failure-description failure) "</p>"
+      "<p>" error ": " description "</p>"
       "</body></html>\n")))))
 
 (define (redirect-response uri)
