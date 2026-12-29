@@ -9,6 +9,7 @@
          "codes.rkt"
          "mail.rkt"
          "tokens.rkt"
+         "flow.rkt"
          "http.rkt")
 
 (provide signet-version
@@ -17,6 +18,7 @@
          (all-from-out "codes.rkt")
          (all-from-out "mail.rkt")
          (all-from-out "tokens.rkt")
+         (all-from-out "flow.rkt")
          (all-from-out "http.rkt"))
 
-(define signet-version "0.1")
+(define signet-version "0.2")

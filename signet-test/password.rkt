@@ -5,7 +5,7 @@
 ;; behavior for the stored-hash layer. Iteration counts stay low:
 ;; these pin correctness, not slowness.
 
-(require rackunit racket/string
+(require rackunit racket/string racket/random
          (only-in (submod "../signet/password.rkt" internal) pbkdf2-dk)
          (prefix-in p: "../signet/password.rkt"))
 
@@ -101,3 +101,41 @@
      (bytes->hex (pbkdf2-dk #"password" #"salt" 4096 32))
      (string-downcase hex)
      "openssl kdf PBKDF2-SHA256 4096")))
+
+;; --- accelerator equivalence ------------------------------------------
+
+;; The libcrypto accelerator must be byte-identical to the pure
+;; implementation on random inputs; when the library cannot load the
+;; parameter simply keeps everything pure (issue #1's fallback path).
+(require (prefix-in pw: "../signet/password.rkt")
+         racket/random)
+
+(check-not-false (member (pw:current-pbkdf2-backend)
+                            (list 'auto 'pure 'libcrypto)))
+
+(when (pw:libcrypto-pbkdf2-available?)
+  (for ([i (in-range 5)])
+    (define pass (crypto-random-bytes (add1 (random 32))))
+    (define salt (crypto-random-bytes (add1 (random 32))))
+    (define iters (* 100 (add1 (random 40))))
+    (define dklen (+ 16 (random 48)))
+    (check-equal?
+     (parameterize ([pw:current-pbkdf2-backend 'libcrypto])
+       (pbkdf2-dk pass salt iters dklen))
+     (parameterize ([pw:current-pbkdf2-backend 'pure])
+       (pbkdf2-dk pass salt iters dklen))
+     (format "cross-backend vector ~a" i))))
+
+;; Forced-pure still works everywhere, accelerated or not.
+(check-equal?
+ (parameterize ([pw:current-pbkdf2-backend 'pure])
+   (pbkdf2-dk #"password" #"salt" 4096 32))
+ (pbkdf2-dk #"password" #"salt" 4096 32))
+
+;; The OWASP default round-trips through the accelerated path in
+;; interactive time (no timing assert — the cross-backend vectors are
+;; the correctness gate; this is a smoke check that 600k completes).
+(check-true
+ (pw:verify-password
+  "correct horse"
+  (pw:password-hash-encode (pw:hash-password "correct horse"))))

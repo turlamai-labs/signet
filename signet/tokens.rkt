@@ -27,6 +27,7 @@
   [keyring-keys (-> keyring? (listof signet-key?))]
   [keyring-add! (-> keyring? signet-key? void?)]
   [keyring-jwks (-> keyring? (listof jose:jwk?))]
+  [keyring-verify (-> keyring? string? (or/c bytes? #f))]
   [issue-id-token
    (->* (keyring? string? string? string?)
         (#:extra-claims hash? #:now exact-nonnegative-integer?
@@ -74,6 +75,28 @@
 
 (define (keyring-jwks ring)
   (map signet-key-jwk (keyring-keys ring)))
+
+;; Verify a compact JWS against the ring: the header kid picks the key
+;; when it names one, otherwise every key is tried; EdDSA only. Any
+;; parse or verification failure answers #f — this is a filter over
+;; untrusted input, not an error path.
+(define (keyring-verify ring compact)
+  (with-handlers ([exn:fail? (lambda (e) #f)])
+    (define kid
+      (hash-ref (jose:jws-header-jsexpr (jose:jws-parse compact)) 'kid #f))
+    (define ordered
+      (if kid
+          (append (filter (lambda (k) (string=? (signet-key-kid k) kid))
+                          (keyring-keys ring))
+                  (remove-duplicates
+                   (filter (lambda (k) (not (string=? (signet-key-kid k) kid)))
+                           (keyring-keys ring))))
+          (keyring-keys ring)))
+    (for/or ([k (in-list ordered)])
+      (with-handlers ([jose:exn:fail:jws? (lambda (e) #f)])
+        (jose:jws-payload
+         (jose:jws-verify compact (signet-key-public k)
+                          #:algorithms '(EdDSA)))))))
 
 ;; --- ID tokens --------------------------------------------------------
 

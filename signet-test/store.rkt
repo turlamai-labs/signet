@@ -5,14 +5,11 @@
 ;; double-spend, expiry honored), throttle windows, audit rows and
 ;; client lookup.
 
-(require rackunit racket/system racket/file
-         (prefix-in s: "../signet/store.rkt"))
+(require rackunit racket/system
+         (prefix-in s: "../signet/store.rkt")
+         "../signet/private/tmp.rkt")
 
-(for ([f (in-list '("/tmp/signet-store-test.db"
-                    "/tmp/signet-store-test.db-wal"
-                    "/tmp/signet-store-test.db-shm"))])
-  (with-handlers ([exn:fail? (lambda (e) (void))]) (delete-file f)))
-(define st (s:open-store! "/tmp/signet-store-test.db"))
+(define st (s:open-store! (fresh-db-path "signet-store-test")))
 
 ;; --- accounts ---------------------------------------------------------
 

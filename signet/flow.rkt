@@ -1,0 +1,431 @@
+#lang racket/base
+
+;; The authorization-code flow (RFC 6749 section 4.1, OIDC Core
+;; section 3.1, PKCE RFC 7636): authorize-request validation, the
+;; login step, one-time code issuance and redemption, and the userinfo
+;; bearer surface. Pure decisions over the store, keyring, and mail
+;; seam — HTTP shaping lives in http.rkt, wiring in the service layer.
+;; Credentials pass through exactly once: passwords and one-time
+;; values are verified and forgotten, and only derived values (code
+;; and token hashes) reach the store.
+
+;; The login form round-trips the validated authorize request through
+;; the browser as an EdDSA-signed compact JWS (a miniature OIDC Core
+;; section 6.1 request object): the POST re-verifies the signature, so
+;; a tampered client_id/redirect_uri cannot ride a stolen form. Every
+;; field is re-validated against the store at redemption time anyway.
+
+(require racket/contract racket/string racket/list racket/random json)
+
+(require (prefix-in jose: jose)
+         (prefix-in store: "store.rkt")
+         (prefix-in pw: "password.rkt")
+         (prefix-in codes: "codes.rkt")
+         (prefix-in mail: "mail.rkt")
+         (prefix-in tok: "tokens.rkt"))
+
+(provide
+ (contract-out
+  [authorization-code-ttl-seconds exact-positive-integer?]
+  [access-token-ttl-seconds exact-positive-integer?]
+  [auth-request? (-> any/c boolean?)]
+  [auth-request-client-id (-> auth-request? string?)]
+  [auth-request-redirect-uri (-> auth-request? string?)]
+  [auth-request-scope (-> auth-request? string?)]
+  [auth-request-nonce (-> auth-request? (or/c string? #f))]
+  [auth-request-state (-> auth-request? (or/c string? #f))]
+  [auth-request-code-challenge (-> auth-request? string?)]
+  [auth-request-method (-> auth-request? string?)]
+  [authorize-failure? (-> any/c boolean?)]
+  [authorize-failure-error (-> authorize-failure? string?)]
+  [authorize-failure-description (-> authorize-failure? string?)]
+  [authorize-failure-redirect-uri (-> authorize-failure? (or/c string? #f))]
+  [authorize-failure-state (-> authorize-failure? (or/c string? #f))]
+  [authorize-request-validate
+   (-> store:store? (listof (cons/c string? string?))
+       (or/c auth-request? authorize-failure?))]
+  [encode-auth-request (-> tok:keyring? auth-request? string?)]
+  [decode-auth-request (-> tok:keyring? string? (or/c auth-request? #f))]
+  [code-redirect? (-> any/c boolean?)]
+  [code-redirect-uri (-> code-redirect? string?)]
+  [code-redirect-code (-> code-redirect? string?)]
+  [code-redirect-state (-> code-redirect? (or/c string? #f))]
+  [login-retry? (-> any/c boolean?)]
+  [login-retry-reason (-> login-retry? symbol?)]
+  [login!
+   (->* (store:store? tok:keyring? string? (or/c string? #f)
+                      (or/c string? #f) auth-request?)
+        (#:now exact-nonnegative-integer?)
+        (or/c code-redirect? login-retry?))]
+  [request-login-code!
+   (->* (store:store? mail:mail-sender? string?)
+        (#:now exact-nonnegative-integer? #:send mail:mail-send/c)
+        'ok)]
+  [token-success? (-> any/c boolean?)]
+  [token-success-id-token (-> token-success? string?)]
+  [token-success-access-token (-> token-success? string?)]
+  [token-success-expires-in (-> token-success? exact-positive-integer?)]
+  [oauth-failure? (-> any/c boolean?)]
+  [oauth-failure-status (-> oauth-failure? exact-nonnegative-integer?)]
+  [oauth-failure-error (-> oauth-failure? string?)]
+  [oauth-failure-description (-> oauth-failure? string?)]
+  [token-exchange!
+   (->* (store:store? tok:keyring? string? string?
+                      (or/c string? #f)
+                      (listof (cons/c string? string?)))
+        (#:now exact-nonnegative-integer?)
+        (or/c token-success? oauth-failure?))]
+  [userinfo
+   (->* (store:store? string?)
+        (#:now exact-nonnegative-integer?)
+        (or/c hash? #f))]))
+
+;; RFC 6749 section 4.1.3 keeps authorization codes short-lived; the
+;; code exists for one browser redirect, not for people.
+(define authorization-code-ttl-seconds 300)
+(define access-token-ttl-seconds 3600)
+
+(struct auth-request (client-id redirect-uri scope nonce state
+                                code-challenge method) #:transparent)
+(struct authorize-failure (error description redirect-uri state)
+  #:transparent)
+(struct code-redirect (uri code state) #:transparent)
+;; Reasons never distinguish unknown email from wrong password: no
+;; account enumeration through the login form.
+(struct login-retry (reason) #:transparent)
+(struct token-success (id-token access-token expires-in) #:transparent)
+(struct oauth-failure (status error description) #:transparent)
+
+;; --- helpers ----------------------------------------------------------
+
+(define (param-ref params key)
+  (define hit (assoc key params string=?))
+  (and hit (cdr hit)))
+
+(define (non-empty-string? s) (and (string? s) (positive? (string-length s))))
+
+;; RFC 3986 unreserved, the verifier/challenge alphabet (43-128 for
+;; verifiers per RFC 7636 section 4.1; challenges are the same shape).
+(define verifier-pattern #px"^[A-Za-z0-9._~-]{43,128}$")
+
+(define (valid-challenge? s)
+  (and (string? s) (regexp-match? verifier-pattern s)))
+
+(define (scope-has-openid? scope)
+  (and (member "openid" (string-split scope " ") string=?) #t))
+
+;; --- authorize-request validation -------------------------------------
+
+(define (authorize-request-validate st params)
+  (define (redirect-failure error description)
+    (authorize-failure error description
+                       (param-ref params "redirect_uri")
+                       (param-ref params "state")))
+  (define client-id (param-ref params "client_id"))
+  (define client (and client-id (store:store-client-lookup st client-id)))
+  (cond
+    ;; No trusted redirect destination exists yet: the failure renders
+    ;; as an error page, never as a redirect (RFC 6749 4.1.2.1).
+    [(not (non-empty-string? client-id))
+     (authorize-failure "invalid_request" "client_id is required" #f #f)]
+    [(not client)
+     (authorize-failure "invalid_request" "unknown client" #f #f)]
+    [(not (let ([uri (param-ref params "redirect_uri")])
+            (and uri (member uri (store:client-redirect-uris client)
+                             string=?))))
+     (authorize-failure
+      "invalid_request" "redirect_uri missing or not registered" #f #f)]
+    [(not (string=? (or (param-ref params "response_type") "") "code"))
+     (redirect-failure "unsupported_response_type"
+                       "only response_type=code is supported")]
+    [(not (scope-has-openid? (or (param-ref params "scope") "")))
+     (redirect-failure "invalid_scope" "scope must include openid")]
+    [else
+     (define challenge (param-ref params "code_challenge"))
+     (define method (param-ref params "code_challenge_method"))
+     (define public-client? (not (store:client-secret-hash client)))
+     (cond
+       [(and public-client? (not (valid-challenge? challenge)))
+        (redirect-failure
+         "invalid_request" "public clients must send an S256 code_challenge")]
+       [(and challenge (not (valid-challenge? challenge)))
+        (redirect-failure "invalid_request" "malformed code_challenge")]
+       ;; RFC 7636 defaults the method to plain; we never accept it.
+       [(and challenge (not (string=? (or method "plain") "S256")))
+        (redirect-failure
+         "invalid_request" "code_challenge_method must be S256")]
+       [else
+        (auth-request client-id
+                      (param-ref params "redirect_uri")
+                      (or (param-ref params "scope") "openid")
+                      (param-ref params "nonce")
+                      (param-ref params "state")
+                      (or challenge "")
+                      (if challenge "S256" ""))])]))
+
+;; --- signed request round trip ----------------------------------------
+
+;; Canonical JSON of the validated request, signed EdDSA by the ring's
+;; signing key. typ marks the kind for future readers.
+(define (encode-auth-request ring ar)
+  (jose:jws-sign
+   (string->bytes/utf-8
+    (jsexpr->string
+     (hasheq 'client_id (auth-request-client-id ar)
+             'redirect_uri (auth-request-redirect-uri ar)
+             'scope (auth-request-scope ar)
+             'nonce (or (auth-request-nonce ar) "")
+             'state (or (auth-request-state ar) "")
+             'code_challenge (auth-request-code-challenge ar)
+             'code_challenge_method (auth-request-method ar))))
+   (hasheq 'typ "authreq")
+   (tok:signet-key-private (tok:keyring-signing-key ring))
+   #:alg 'EdDSA))
+
+;; Signature first, shape second: a payload that verifies but does not
+;; decode to a plausible request is simply rejected.
+(define (decode-auth-request ring s)
+  (define payload (tok:keyring-verify ring s))
+  (define fields
+    (and payload
+         (with-handlers ([exn:fail? (lambda (e) #f)])
+           (string->jsexpr (bytes->string/utf-8 payload)))))
+  (define (field name)
+    (define v (hash-ref fields (string->symbol name) #f))
+    (and (string? v) v))
+  (and (hash? fields)
+       (field "client_id")
+       (field "redirect_uri")
+       (auth-request (field "client_id")
+                     (field "redirect_uri")
+                     (or (field "scope") "openid")
+                     (let ([n (field "nonce")]) (and (non-empty-string? n) n))
+                     (let ([s (field "state")]) (and (non-empty-string? s) s))
+                     (or (field "code_challenge") "")
+                     (or (field "code_challenge_method") ""))))
+
+;; --- login ------------------------------------------------------------
+
+;; Five bad attempts per email per fifteen minutes; success resets the
+;; window (counting only failures keeps honest users honest).
+(define login-attempt-limit 5)
+(define login-window-seconds 900)
+
+(define (login! st ring email password otp ar #:now [now (current-seconds)])
+  (define key (format "login:~a" (string-downcase (string-trim (or email "")))))
+  (define attempts (store:store-throttle-hit! st key login-window-seconds
+                                              login-attempt-limit))
+  (cond
+    [(> attempts login-attempt-limit)
+     (store:store-audit-add! st "login-throttled" #f key)
+     (login-retry 'throttled)]
+    [else
+     (define account (store:store-account-by-email st (or email "")))
+     (cond
+       ;; Same answer shape for unknown email, wrong password, and
+       ;; disabled accounts.
+       [(not account) (fail-login st #f key)]
+       [(store:account-disabled? account) (fail-login st account key)]
+       [(non-empty-string? password)
+        (if (and (store:account-password-hash account)
+                 (pw:verify-password password
+                                     (store:account-password-hash account)))
+            (succeed-login st ring account ar now key)
+            (fail-login st account key))]
+       [(non-empty-string? otp)
+        (if (codes:check-code! st (store:account-id account) "login" otp
+                               #:now now)
+            (begin
+              ;; A live code from the mailbox is proof of possession.
+              (store:store-account-set-email-verified!
+               st (store:account-id account))
+              (succeed-login st ring account ar now key))
+            (fail-login st account key))]
+       [else (login-retry 'no-credentials)])]))
+
+(define (fail-login st account key)
+  (store:store-audit-add! st "login-fail"
+                          (and account (store:account-id account)) key)
+  (login-retry 'bad-credentials))
+
+(define (succeed-login st ring account ar now key)
+  (store:store-throttle-reset! st key)
+  (store:store-audit-add! st "login-ok" (store:account-id account)
+                          (auth-request-client-id ar))
+  (issue-authorization-code! st (store:account-id account) ar
+                             #:auth-time now
+                             #:now now))
+
+;; 256 bits from the OS CSPRNG; only sha256(code || client_id) rests.
+(define (issue-authorization-code! st account-id ar #:auth-time auth-time
+                                   #:now now)
+  (define code
+    (jose:base64url-encode (crypto-random-bytes 32)))
+  (store:store-auth-code-add!
+   st account-id
+   (auth-request-client-id ar)
+   (auth-request-redirect-uri ar)
+   (auth-request-scope ar)
+   (auth-request-nonce ar)
+   (auth-request-code-challenge ar)
+   (auth-request-method ar)
+   auth-time
+   (+ now authorization-code-ttl-seconds)
+   (codes:sha256-hex (string-append code (auth-request-client-id ar))))
+  (code-redirect (auth-request-redirect-uri ar) code
+                 (auth-request-state ar)))
+
+;; --- one-time login code delivery -------------------------------------
+
+;; Never enumerates: 'ok for every email; mail only leaves for an
+;; existing, enabled account.
+(define (request-login-code! st sender email
+                             #:now [now (current-seconds)]
+                             #:send [send mail:default-send])
+  (define account (store:store-account-by-email st (or email "")))
+  (when (and account (not (store:account-disabled? account)))
+    (codes:issue-code!
+     st (store:account-id account) "login"
+     (lambda (code)
+       (mail:send-code-email
+        sender (store:account-email account)
+        "Your signet sign-in code"
+        (string-append
+         "Enter this code to sign in: " code "\n\n"
+         "The code expires in 5 minutes. If you did not request it, "
+         "ignore this message.")
+        #:send send)
+      ;; issue-code! takes one mailer callback; the real send already
+      ;; happened inside send-code-email's seam above.
+      (void))
+     #:now now))
+  'ok)
+
+;; --- token exchange ---------------------------------------------------
+
+(define (token-exchange! st ring issuer client-id client-secret params
+                         #:now [now (current-seconds)])
+  (define (failure status error description)
+    (oauth-failure status error description))
+  (cond
+    [(not (string=? (or (param-ref params "grant_type") "")
+                    "authorization_code"))
+     (failure 400 "unsupported_grant_type"
+              "only grant_type=authorization_code is supported")]
+    [(not (non-empty-string? client-id))
+     (failure 401 "invalid_client" "client authentication required")]
+    [else
+     (define client (store:store-client-lookup st client-id))
+     (cond
+       [(not client)
+        (store:store-audit-add! st "token-unknown-client" #f client-id)
+        (failure 401 "invalid_client" "unknown client")]
+       [(and (store:client-secret-hash client)
+             (not (and client-secret
+                       (string=? (codes:sha256-hex client-secret)
+                                 (store:client-secret-hash client)))))
+        (store:store-audit-add! st "token-bad-client-auth" #f client-id)
+        (failure 401 "invalid_client" "client authentication failed")]
+       [else
+        (redeem-code st ring issuer client params
+                     #:confidential? (and (store:client-secret-hash client) #t)
+                     #:now now
+                     #:failure failure)])]))
+
+;; Redeem, then bind every check to the stored row: client, redirect,
+;; and (for public clients) PKCE. A code that fails any check is
+;; already spent — replay is indistinguishable from theft.
+(define (redeem-code st ring issuer client params
+                     #:confidential? confidential?
+                     #:now now
+                     #:failure failure)
+  (define client-id (store:client-id client))
+  (define code (param-ref params "code"))
+  (define verifier (param-ref params "code_verifier"))
+  (define redirect-uri (param-ref params "redirect_uri"))
+  (cond
+    [(not (non-empty-string? code))
+     (failure 400 "invalid_request" "code is required")]
+    [(not (non-empty-string? redirect-uri))
+     (failure 400 "invalid_request" "redirect_uri is required")]
+    [(and (not confidential?) (not (non-empty-string? verifier)))
+     (failure 400 "invalid_request"
+              "public clients must send a code_verifier")]
+    [(and verifier (not (regexp-match? verifier-pattern verifier)))
+     (failure 400 "invalid_request" "malformed code_verifier")]
+    [else
+     (define row
+       (store:store-auth-code-consume!
+        st (codes:sha256-hex (string-append code client-id)) client-id now))
+     (cond
+       [(not row)
+        (store:store-audit-add! st "token-bad-code" #f client-id)
+        (failure 400 "invalid_grant"
+                 "code unknown, expired, already used, or wrong client")]
+       [(not (string=? redirect-uri (store:auth-code-redirect-uri row)))
+        (store:store-audit-add! st "token-redirect-mismatch" #f client-id)
+        (failure 400 "invalid_grant" "redirect_uri does not match")]
+       [(not (pkce-matches? verifier row))
+        (store:store-audit-add! st "token-pkce-fail" #f client-id)
+        (failure 400 "invalid_grant" "code_verifier does not match")]
+       ;; Account deleted between issuance and redemption: the code
+       ;; burns, no tokens leave.
+       [(not (store:store-account-by-id st (store:auth-code-account-id row)))
+        (store:store-audit-add! st "token-gone-account" #f client-id)
+        (failure 400 "invalid_grant" "account no longer exists")]
+       [else (issue-tokens st ring issuer client-id row now)])]))
+
+;; S256: base64url(sha256(verifier)), unpadded, equals the challenge
+;; (RFC 7636 section 4.6). Confidential clients may skip PKCE only if
+;; they registered no challenge.
+(define (pkce-matches? verifier row)
+  (define challenge (store:auth-code-challenge row))
+  (or (string=? challenge "")
+      (and (non-empty-string? verifier)
+           (string=? (jose:base64url-encode
+                      (jose:sha256 (string->bytes/utf-8 verifier)))
+                     challenge))))
+
+(define (issue-tokens st ring issuer client-id row now)
+  (define account
+    (store:store-account-by-id st (store:auth-code-account-id row)))
+  (define access-token
+    (jose:base64url-encode (crypto-random-bytes 32)))
+  (store:store-access-token-add!
+   st (codes:sha256-hex access-token)
+   (store:auth-code-account-id row)
+   client-id
+   (store:auth-code-scope row)
+   (+ now access-token-ttl-seconds))
+  (define extra
+    (hasheq 'azp client-id
+            'auth_time (store:auth-code-auth-time row)
+            'email (store:account-email account)
+            'email_verified (store:account-email-verified? account)))
+  (define nonce (store:auth-code-nonce row))
+  (define id-token
+    (tok:issue-id-token
+     ring issuer
+     (number->string (store:auth-code-account-id row))
+     client-id
+     #:extra-claims (if nonce (hash-set extra 'nonce nonce) extra)
+     #:now now))
+  (store:store-audit-add! st "token-issued"
+                          (store:auth-code-account-id row) client-id)
+  (token-success id-token access-token access-token-ttl-seconds))
+
+;; --- userinfo ---------------------------------------------------------
+
+;; Bearer surface: the hash lookup is the only trust decision; the
+;; account row supplies the claims.
+(define (userinfo st token #:now [now (current-seconds)])
+  (define row
+    (and (non-empty-string? token)
+         (store:store-access-token-lookup st (codes:sha256-hex token) now)))
+  (define account
+    (and row (store:store-account-by-id st
+                                        (store:access-token-account-id row))))
+  (and account
+       (hasheq 'sub (number->string (store:account-id account))
+               'email (store:account-email account)
+               'email_verified (store:account-email-verified? account))))
