@@ -264,7 +264,7 @@
   (define segments
     (map path/param-path (url-path (request-uri req))))
   (cond
-    [(equal? segments '("well-known" "openid-configuration"))
+    [(equal? segments '(".well-known" "openid-configuration"))
      (handle-discovery ctx)]
     [(equal? segments '("jwks")) (handle-jwks ctx)]
     [(equal? segments '("authorize"))
