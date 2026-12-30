@@ -225,7 +225,7 @@
           ("password" . "wrong horse")
           ("intent" . "login"))))
 (check-equal? (response-code retry-resp) 200)
-(check-true (string-contains? (html-of retry-resp) "class=\"error\""))
+(check-true (string-contains? (html-of retry-resp) "notice error"))
 (st:store-throttle-reset! (svc:context-store ctx1)
                           "login:user@example.com")
 
@@ -249,6 +249,32 @@
 (check-equal? (response-code send-resp) 200)
 (check-true (string-contains? (html-of send-resp) "验证码已发送"))
 (check-equal? sent-count 1)
+
+;; A failing mail relay renders the fixed send-failed notice — no
+;; exception page, no internals — on the same restartable form.
+(define fail-ctx
+  (svc:make-context
+   (svc:load-config
+    #:getenv (lambda (name)
+               (define hit (assoc name fake-env)) (and hit (cdr hit))))
+   #:send (lambda args (raise-user-error 'smtp "501 boom"))))
+(define fail-form
+  (html-of
+   (svc:handle-authorize-get
+    fail-ctx `(("client_id" . "app")
+               ("redirect_uri" . ,redirect-uri)
+               ("response_type" . "code")
+               ("scope" . "openid")
+               ("code_challenge" . "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+               ("code_challenge_method" . "S256")))))
+(define fail-resp
+  (svc:handle-authorize-post
+   fail-ctx `(("request" . ,(request-field-of fail-form))
+              ("email" . "user@example.com")
+              ("intent" . "send"))))
+(check-equal? (response-code fail-resp) 200)
+(check-true (string-contains? (html-of fail-resp) "验证码发送失败"))
+(check-false (string-contains? (html-of fail-resp) "501"))
 
 ;; POST /token with the verifier: 200 and the full JSON body.
 (define verifier "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")

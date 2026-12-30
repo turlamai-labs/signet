@@ -52,7 +52,8 @@
 ;; --- configuration ----------------------------------------------------
 
 (struct config (issuer port db-path smtp-host smtp-port smtp-user
-                       smtp-pass smtp-hostname listen-ip))
+                       smtp-pass smtp-hostname smtp-from smtp-from-name
+                       listen-ip))
 
 ;; Every variable has a testing/default value; production supplies
 ;; the real ones through the unit file. Missing SMTP settings simply
@@ -72,7 +73,20 @@
    (getenv "SIGNET_SMTP_USER")
    (smtp-pass getenv)
    (or (getenv "SIGNET_SMTP_HOSTNAME") "localhost")
+   (smtp-from getenv (or (getenv "SIGNET_SMTP_USER") "")
+              (or (getenv "SIGNET_SMTP_HOSTNAME") "localhost"))
+   (or (getenv "SIGNET_SMTP_FROM_NAME") "signet")
    (or (getenv "SIGNET_LISTEN_IP") "127.0.0.1")))
+
+;; The envelope sender must be a bare address on a verified domain;
+;; the relay username ("resend") is a credential, not an address.
+;; SIGNET_SMTP_FROM wins; a username that already looks like an
+;; address is accepted; otherwise a no-reply@ on the EHLO hostname
+;; keeps the failure mode a deliverability error, not a syntax 501.
+(define (smtp-from getenv username hostname)
+  (or (getenv "SIGNET_SMTP_FROM")
+      (and (string-contains? username "@") username)
+      (string-append "no-reply@" hostname)))
 
 ;; The password prefers a file (systemd credentials land as files;
 ;; environment lines are readable from /proc). A missing file with no
@@ -114,7 +128,9 @@
                  (config-smtp-port cfg)
                  (or (config-smtp-user cfg) "")
                  (or (config-smtp-pass cfg) "")
-                 #:hostname (config-smtp-hostname cfg)))
+                 #:hostname (config-smtp-hostname cfg)
+                 #:from-address (config-smtp-from cfg)
+                 #:from-name (config-smtp-from-name cfg)))
            send
            cfg))
 
@@ -208,9 +224,19 @@
      (h:authorize-error-page
       "invalid_request" "登录请求无效或已过期，请从应用重新发起登录。")]
     [(string=? (or (ref "intent") "login") "send")
-     (f:request-login-code! store (context-sender ctx) (or (ref "email") "")
-                            #:send (context-send ctx))
-     (h:login-form-response "/authorize" request #:error 'code-sent)]
+     ;; A mail-relay failure is an ordinary bad turn: fixed text, no
+     ;; internals, and the flow stays restartable from the same form.
+     (define outcome
+       (with-handlers ([exn:fail?
+                        (lambda (e)
+                          (log-signet "code mail failed: ~a"
+                                      (exn-message e))
+                          'send-failed)])
+         (f:request-login-code! store (context-sender ctx)
+                                (or (ref "email") "")
+                                #:send (context-send ctx))
+         'code-sent))
+     (h:login-form-response "/authorize" request #:error outcome)]
     [else
      (define result
        (f:login! store ring (or (ref "email") "")

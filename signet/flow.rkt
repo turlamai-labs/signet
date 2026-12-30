@@ -289,11 +289,10 @@
      (lambda (code)
        (mail:send-code-email
         sender (store:account-email account)
-        "Your signet sign-in code"
+        "登录验证码"
         (string-append
-         "Enter this code to sign in: " code "\n\n"
-         "The code expires in 5 minutes. If you did not request it, "
-         "ignore this message.")
+         "您的登录验证码是 " code "，5 分钟内有效。\n\n"
+         "如非本人操作，请忽略本邮件。")
         #:send send)
       ;; issue-code! takes one mailer callback; the real send already
       ;; happened inside send-code-email's seam above.

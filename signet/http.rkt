@@ -141,25 +141,76 @@
     [(throttled) "尝试次数过多，请 15 分钟后再试。"]
     [(no-credentials) "请输入密码，或申请一次性验证码。"]
     [(code-sent) "验证码已发送，请查收邮件。"]
+    [(send-failed) "验证码发送失败，请稍后重试。"]
     [else "登录失败，请重试。"]))
+
+;; Shared page shell: tokens only, both color schemes, no client-side
+;; code. Reused by the login form and the authorize error page.
+(define page-css
+  (string-append
+   ":root{color-scheme:light dark}"
+   "*{box-sizing:border-box;margin:0}"
+   "body{font-family:system-ui,-apple-system,'PingFang SC',"
+   "'Microsoft YaHei',sans-serif;line-height:1.6;"
+   "background:#f5f6f8;color:#1f2328;"
+   "min-height:100vh;display:flex;align-items:center;"
+   "justify-content:center;padding:24px}"
+   "@media(prefers-color-scheme:dark){body{background:#15171c;"
+   "color:#e6e8eb}}"
+   ".card{width:100%;max-width:380px;background:#fff;border-radius:16px;"
+   "padding:36px 32px;box-shadow:0 1px 2px rgba(0,0,0,.04),"
+   "0 12px 32px rgba(0,0,0,.08)}"
+   "@media(prefers-color-scheme:dark){.card{background:#1e2128;"
+   "box-shadow:0 1px 2px rgba(0,0,0,.3),0 12px 32px rgba(0,0,0,.4)}}"
+   "h1{font-size:20px;font-weight:600;letter-spacing:.2px}"
+   ".sub{margin-top:6px;font-size:14px;color:#6b7280}"
+   "@media(prefers-color-scheme:dark){.sub{color:#9aa1ab}}"
+   "form{margin-top:28px}"
+   "label{display:block;font-size:13px;color:#57606a;margin-top:18px}"
+   "@media(prefers-color-scheme:dark){label{color:#9aa1ab}}"
+   "input{width:100%;font:inherit;font-size:16px;color:inherit;"
+   "margin-top:6px;padding:11px 14px;border:1px solid #d0d7de;"
+   "border-radius:8px;background:transparent;"
+   "transition:border-color .15s,box-shadow .15s}"
+   "input:focus{outline:none;border-color:#2f6fed;"
+   "box-shadow:0 0 0 3px rgba(47,111,237,.18)}"
+   "@media(prefers-color-scheme:dark){input{border-color:#3a4150}}"
+   ".hint{font-size:12px;color:#8b929c;margin-top:4px}"
+   ".notice{margin-top:22px;padding:10px 14px;border-radius:8px;"
+   "font-size:14px}"
+   ".error{background:rgba(220,38,38,.08);color:#c2372f}"
+   ".ok{background:rgba(22,138,24,.08);color:#217a26}"
+   "@media(prefers-color-scheme:dark){.error{background:"
+   "rgba(248,113,113,.12);color:#f87171}.ok{background:"
+   "rgba(74,222,128,.1);color:#4ade80}}"
+   "button{width:100%;font:inherit;font-size:15px;font-weight:500;"
+   "margin-top:14px;padding:11px 0;border-radius:8px;cursor:pointer;"
+   "transition:background .15s,border-color .15s}"
+   ".primary{background:#2f6fed;border:1px solid #2f6fed;color:#fff}"
+   ".primary:hover{background:#2860d4}"
+   ".secondary{background:transparent;border:1px solid #d0d7de;"
+   "color:#374151}"
+   ".secondary:hover{border-color:#9aa1ab}"
+   "@media(prefers-color-scheme:dark){.secondary{border-color:#3a4150;"
+   "color:#c9d1d9}}"))
 
 ;; A single form, no client-side code. The only dynamic values are the
 ;; action URL (our own issuer-relative path), the signed request token
-;; (base64url alphabet plus dots), and a fixed-vocabulary error line;
+;; (base64url alphabet plus dots), and a fixed-vocabulary notice line;
 ;; nothing user-typed is echoed back.
 (define (login-form-html action-url request #:error [error #f])
   (string-append
    "<!DOCTYPE html>\n"
    "<html lang=\"zh\"><head><meta charset=\"utf-8\">"
    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-   "<title>signet 登录</title>"
-   "<style>body{font-family:system-ui,sans-serif;max-width:22rem;"
-   "margin:4rem auto;padding:0 1rem}input{width:100%;margin:.3rem 0;"
-   "padding:.6rem;box-sizing:border-box}button{margin:.3rem .3rem .3rem 0;"
-   "padding:.6rem 1.2rem}.error{color:#b00020}</style></head><body>"
-   "<h1>signet 登录</h1>"
+   "<title>账号登录</title>"
+   "<style>" page-css "</style></head><body>"
+   "<main class=\"card\">"
+   "<h1>账号登录</h1>"
+   "<p class=\"sub\">使用您的邮箱登录</p>"
    (if error
-       (format "<p class=\"error\" role=\"alert\">~a</p>"
+       (format "<p class=\"notice ~a\" role=\"alert\">~a</p>"
+               (if (eq? error 'code-sent) "ok" "error")
                (login-error-text error))
        "")
    "<form method=\"post\" action=\"" action-url "\">"
@@ -168,12 +219,15 @@
    "autocomplete=\"username\"></label>"
    "<label>密码<input type=\"password\" name=\"password\" "
    "autocomplete=\"current-password\"></label>"
-   "<label>一次性验证码（无密码登录）"
-   "<input name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\">"
-   "</label>"
-   "<button type=\"submit\" name=\"intent\" value=\"login\">登录</button>"
-   "<button type=\"submit\" name=\"intent\" value=\"send\">发送验证码</button>"
-   "</form></body></html>\n"))
+   "<label>一次性验证码"
+   "<input name=\"code\" inputmode=\"numeric\" "
+   "autocomplete=\"one-time-code\">"
+   "<span class=\"hint\">无密码登录：先点下方「发送验证码」</span></label>"
+   "<button type=\"submit\" name=\"intent\" value=\"login\" "
+   "class=\"primary\">登录</button>"
+   "<button type=\"submit\" name=\"intent\" value=\"send\" "
+   "class=\"secondary\">发送验证码</button>"
+   "</form></main></body></html>\n"))
 
 (define (login-form-response action-url request #:error [error #f])
   (response/full
@@ -194,10 +248,14 @@
     (string->bytes/utf-8
      (string-append
       "<!DOCTYPE html>\n<html lang=\"zh\"><head><meta charset=\"utf-8\">"
-      "<title>signet 授权失败</title></head><body>"
+      "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+      "<title>授权失败</title>"
+      "<style>" page-css "</style></head><body>"
+      "<main class=\"card\">"
       "<h1>授权请求无效</h1>"
-      "<p>" error ": " description "</p>"
-      "</body></html>\n")))))
+      "<p class=\"sub\">请从应用重新发起登录。</p>"
+      "<p class=\"notice error\" role=\"alert\">" error ": " description "</p>"
+      "</main></body></html>\n")))))
 
 (define (redirect-response uri)
   (response/full
