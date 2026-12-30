@@ -5,7 +5,7 @@
 ;; (Basic and Bearer parsing), and every route handler driven as
 ;; plain data — no sockets anywhere.
 
-(require rackunit racket/string racket/list json net/base64 net/url racket/promise
+(require rackunit racket/string racket/list json net/base64 net/url racket/promise racket/file
          web-server/http
          (prefix-in svc: "../signet/service.rkt")
          (prefix-in f: "../signet/flow.rkt")
@@ -62,7 +62,7 @@
 (check-equal? (svc:config-issuer cfg) "https://id.example.com")
 (check-equal? (svc:config-port cfg) 9111)
 
-;; Defaults when the environment is empty.
+
 (define empty-cfg (svc:load-config #:getenv (lambda (name) #f)))
 (check-equal? (svc:config-port empty-cfg) 8666)
 (check-equal? (svc:config-issuer empty-cfg) "http://localhost:8666")
@@ -83,6 +83,49 @@
 (check-equal?
  (jose:jwk-kid (first (tok:keyring-jwks (svc:context-ring ctx2)))) kid1)
 (check-equal? (length (st:store-signing-keys (svc:context-store ctx2))) 1)
+
+;; The SMTP password prefers a credentials file (systemd
+;; credentials land as files) over the environment: the observable
+;; path is a send intent actually reaching the mail seam.
+(let* ([pass-file (make-temporary-file "signet-pass-~a.txt")]
+       [file-db (fresh-db-path "signet-svc-passfile")]
+       [file-cfg
+        (svc:load-config
+         #:getenv (lambda (name)
+                    (case name
+                      [("SIGNET_ISSUER") "https://id.example.com"]
+                      [("SIGNET_DB") file-db]
+                      [("SIGNET_SMTP_HOST") "smtp.example.com"]
+                      [("SIGNET_SMTP_USER") "resend"]
+                      [("SIGNET_SMTP_PASS_FILE") (path->string pass-file)]
+                      [else #f])))])
+  (call-with-output-file pass-file
+    (lambda (o) (display "file-secret\n" o)) #:exists 'replace)
+  (define file-sent 0)
+  (define file-ctx
+    (svc:make-context file-cfg
+                      #:send (lambda args (set! file-sent (add1 file-sent)))))
+  (st:store-client-add! (svc:context-store file-ctx) "app"
+                        (list "https://app.example.com/cb"))
+  (st:store-account-add! (svc:context-store file-ctx) "user@example.com" #f)
+  (define file-form
+    (html-of
+     (svc:handle-authorize-get
+      file-ctx `(("client_id" . "app")
+                 ("redirect_uri" . "https://app.example.com/cb")
+                 ("response_type" . "code")
+                 ("scope" . "openid")
+                 ("state" . "pf")
+                 ("code_challenge" . "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+                 ("code_challenge_method" . "S256")))))
+  (check-equal?
+   (response-code
+    (svc:handle-authorize-post
+     file-ctx `(("request" . ,(request-field-of file-form))
+                ("email" . "user@example.com")
+                ("intent" . "send"))))
+   200)
+  (check-equal? file-sent 1))
 
 ;; --- adapters ---------------------------------------------------------
 

@@ -8,7 +8,7 @@
 ;; environment variables (systemd Environment= on the production
 ;; box); the loader takes an injectable getenv for tests.
 
-(require racket/contract racket/string racket/list racket/random
+(require racket/contract racket/string racket/list racket/random racket/file
          racket/match
          net/base64 net/url (prefix-in codec: net/uri-codec)
          web-server/http
@@ -70,9 +70,20 @@
    (getenv "SIGNET_SMTP_HOST")
    (num "SIGNET_SMTP_PORT" 465)
    (getenv "SIGNET_SMTP_USER")
-   (getenv "SIGNET_SMTP_PASS")
+   (smtp-pass getenv)
    (or (getenv "SIGNET_SMTP_HOSTNAME") "localhost")
    (or (getenv "SIGNET_LISTEN_IP") "127.0.0.1")))
+
+;; The password prefers a file (systemd credentials land as files;
+;; environment lines are readable from /proc). A missing file with no
+;; environment value simply leaves mail unconfigured.
+(define (smtp-pass getenv)
+  (define from-file
+    (let ([path (getenv "SIGNET_SMTP_PASS_FILE")])
+      (and path (file-exists? path)
+           (string-trim (file->string path)))))
+  (or (and from-file (positive? (string-length from-file)) from-file)
+      (getenv "SIGNET_SMTP_PASS")))
 
 ;; --- context ----------------------------------------------------------
 
@@ -264,7 +275,7 @@
   (define segments
     (map path/param-path (url-path (request-uri req))))
   (cond
-    [(equal? segments '("well-known" "openid-configuration"))
+    [(equal? segments '(".well-known" "openid-configuration"))
      (handle-discovery ctx)]
     [(equal? segments '("jwks")) (handle-jwks ctx)]
     [(equal? segments '("authorize"))
