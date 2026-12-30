@@ -1,0 +1,39 @@
+name: release-tree
+
+# Builds the deployment tarball with precompiled bytecode. The host is
+# Linux x86_64 / Racket 9.0 (cs) — this job pins exactly that pair, so
+# the .zo files load there while the server itself never runs raco.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: turlamai-labs/jose
+          path: deps/jose
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: turlamai-labs/oidc-client
+          path: deps/oidc-client
+      - uses: Bogdanp/setup-racket@2466913449df77df2bad149d1f2fc4e1ea4795dd # v1.15
+        with:
+          version: "9.0"
+          architecture: x64
+      - name: Assemble and compile
+        run: |
+          JOSE_COLLECTION_DIR=deps/jose/jose \
+          OIDC_COLLECTION_DIR=deps/oidc-client/oidc-client \
+          bash deploy/build-tree.sh dist/signet-tree
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signet-tree-${{ github.sha }}
+          path: dist/signet-tree.tgz
+          retention-days: 14
