@@ -4,7 +4,7 @@
 ;; the composed message; production never overrides it, tests always
 ;; do. No test opens a socket.
 
-(require rackunit racket/list
+(require rackunit racket/list racket/string
          (prefix-in m: "../signet/mail.rkt"))
 
 (define calls '())
@@ -59,3 +59,17 @@
                      #:send (lambda args args)))
 (check-equal? (list-ref seam-args 5) "bot@example.com")
 (check-equal? (list-ref seam-args 6) "signet")
+
+;; The wire header: one pre-composed CRLF string ending in CRLF —
+;; net/smtp writes it raw after DATA, so a list (or bare-LF joins)
+;; would reach the server as an unparsable single line. That was the
+;; Resend "550 Missing or invalid from field: undefined" bug.
+(define hdr
+  (m:compose-message-header "no-reply@notify.example.com" "Publy 账号"
+                            "u@example.com" "登录验证码"))
+(check-true (string-contains? hdr "From: Publy 账号 <no-reply@notify.example.com>\r\n"))
+(check-true (string-contains? hdr "To: u@example.com\r\n"))
+(check-true (string-contains? hdr "Subject: 登录验证码\r\n"))
+(check-false (string-contains? hdr "\nFrom:"))
+(check-true (regexp-match? #px"\r\n$" hdr))
+(check-false (string-prefix? hdr "("))

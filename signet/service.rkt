@@ -337,9 +337,11 @@
    #:command-line? #t
    #:stateless? #t))
 
-;; Minimal logger until the service grows a real one.
+;; Minimal logger until the service grows a real one. stderr, not
+;; racket's logger: log-message without a receiver writes nothing, and
+;; the journal only ever saw stderr anyway.
 (define (log-signet fmt . args)
-  (log-message (current-logger) 'info 'signet (apply format fmt args) #f))
+  (eprintf "signet: ~a\n" (apply format fmt args)))
 
 (module+ main
   (run-service (load-config)))
