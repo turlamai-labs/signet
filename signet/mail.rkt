@@ -1,8 +1,10 @@
 #lang racket/base
 
 ;; Outbound mail through the family Resend SMTP relay (implicit TLS
-;; on 465). The sender is a value built from explicit connection
-;; parameters; nothing connects at module load, and tests inject
+;; on 465). The envelope sender (MAIL FROM) must be a bare address on
+;; a verified domain — the SMTP *username* is a relay credential
+;; ("resend"), never a valid From. The display name rides only in the
+;; From: header. Nothing connects at module load, and tests inject
 ;; their own transport through the send seam. Messages are plain
 ;; UTF-8 text with a single subject — verification codes and
 ;; password-reset notices, nothing else (no HTML, no attachments, no
@@ -15,7 +17,9 @@
   [mail-sender? (-> any/c boolean?)]
   [make-mail-sender
    (->* (string? exact-positive-integer? string? string?)
-        (#:hostname string?)
+        (#:hostname string?
+         #:from-address string?
+         #:from-name string?)
         mail-sender?)]
   [send-code-email
    (->* (mail-sender? string? string? string?)
@@ -24,31 +28,43 @@
   [default-send mail-send/c]
   [mail-send/c contract?]))
 
-(struct mail-sender (host port username password hostname))
+(struct mail-sender (host port username password hostname
+                         from-address from-name))
 
-;; hostname names this server in EHLO (the sending server parameter).
+;; hostname names this server in EHLO (the sending server parameter);
+;; from-address is the envelope sender and From: header address;
+;; from-name is an optional display name for the header only.
 (define (make-mail-sender host port username password
-                          #:hostname [hostname "localhost"])
-  (mail-sender host port username password hostname))
+                          #:hostname [hostname "localhost"]
+                          #:from-address [from-address username]
+                          #:from-name [from-name "signet"])
+  (mail-sender host port username password hostname
+               from-address from-name))
 
 ;; The seam contract: (send host port username password hostname
-;; from to subject body).
+;; from-address from-display to subject body).
 (define mail-send/c
   (-> string? exact-positive-integer? string? string? string?
-      string? string? string? string? any))
+      string? string? string? string? string? any))
+
+;; "Name <addr>" for the header; the envelope keeps the bare address.
+(define (from-header address display)
+  (if (string=? display "")
+      address
+      (format "~a <~a>" display address)))
 
 ;; Default transport: net/smtp over implicit TLS (ssl-connect in
 ;; secure mode replaces the TCP connect; no STARTTLS round trip).
 (define (default-send host port username password hostname
-                      from to subject body)
+                      from-address from-display to subject body)
   (define (connect server port-no)
     (ssl-connect server port-no 'secure))
   (parameterize ([smtp-sending-server hostname])
     (smtp-send-message
      host
-     from
+     from-address
      (list to)
-     (list (format "From: ~a" from)
+     (list (format "From: ~a" (from-header from-address from-display))
            (format "To: ~a" to)
            (format "Subject: ~a" subject)
            "MIME-Version: 1.0"
@@ -66,5 +82,6 @@
         (mail-sender-username sender)
         (mail-sender-password sender)
         (mail-sender-hostname sender)
-        (format "signet <~a>" (mail-sender-username sender))
+        (mail-sender-from-address sender)
+        (mail-sender-from-name sender)
         to subject body))
