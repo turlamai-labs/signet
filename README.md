@@ -58,8 +58,11 @@ refuse to run without `--yes`.
 
 ## Self-service pages
 
-Two pages exist for the account owner, neither of which needs a login:
+Three pages exist for the account owner, none of which needs a login:
 
+- `/signup` — receive a code by mail, then set a password. The address is
+  claimed as a passwordless row when the code is minted, so the row cannot
+  log in or hold a grant until the code is redeemed.
 - `/reset` — receive a code by mail, then set a new password. A live
   `reset` code is mailbox proof; success also ends every existing
   session of that account.
@@ -67,8 +70,19 @@ Two pages exist for the account owner, neither of which needs a login:
   shows the recent logins (user agent + client) and offers one button:
   sign out everywhere, which deletes the account's bearer tokens.
 
-Disabled accounts can do neither: an admin's decision is not undoable
-from these forms.
+Disabled accounts can do none of them, and a signup code never rewrites a
+password: an admin's decision is not undoable from these forms, and an
+existing password is not a reset shortcut.
+
+## RP-initiated logout
+
+`/logout` is the OIDC `end_session_endpoint` (advertised in discovery). It
+requires an `id_token_hint` this issuer signed and addressed to a
+registered client, revokes that account's bearer tokens, and only then
+redirects — to a `post_logout_redirect_uri` registered for the same
+client, carrying `state` through. Anything else is refused without a
+redirect; with no target at all the browser lands on a local "signed out"
+page.
 
 ## Admin console
 

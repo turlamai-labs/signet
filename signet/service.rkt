@@ -41,6 +41,9 @@
                                response?)]
   [handle-reset-get (-> context? response?)]
   [handle-reset-post (-> context? (listof (cons/c string? string?)) response?)]
+  [handle-signup-get (-> context? response?)]
+  [handle-signup-post (-> context? (listof (cons/c string? string?)) response?)]
+  [handle-logout (-> context? (listof (cons/c string? string?)) response?)]
   [handle-account-get (-> context? (listof (cons/c string? string?)) response?)]
   [handle-account-post (-> context? (listof (cons/c string? string?)) response?)]
   [handle-admin-get (->* (context? (listof (cons/c string? string?)))
@@ -383,6 +386,58 @@
                  [(weak-password) 'weak-password]
                  [else 'error]))]))
 
+;; --- registration and RP-initiated logout ----------------------------
+
+(define (handle-signup-get ctx)
+  (h:signup-page-response))
+
+(define (handle-signup-post ctx params)
+  (define (ref key)
+    (define hit (assoc key params string=?))
+    (and hit (cdr hit)))
+  (define store (context-store ctx))
+  (define email (or (ref "email") ""))
+  (cond
+    [(string=? (or (ref "intent") "signup") "send")
+     (define outcome
+       (if (not (context-sender ctx))
+           'error
+           (with-handlers ([exn:fail?
+                            (lambda (e)
+                              (log-signet "signup mail failed: ~a" (exn-message e))
+                              'error)])
+             (f:request-signup-code! store (context-sender ctx) email
+                                     #:send (context-send ctx))
+             'sent)))
+     (h:signup-page-response #:notice outcome #:email email)]
+    [else
+     (define status
+       (f:register! store email (or (ref "code") "") (or (ref "password") "")))
+     (case status
+       [(ok) (h:signup-done-response email)]
+       [(exists) (h:signup-page-response #:notice 'exists #:email email)]
+       [(bad-code) (h:signup-page-response #:notice 'bad-code #:email email)]
+       [(weak-password) (h:signup-page-response #:notice 'weak-password #:email email)]
+       [else (h:signup-page-response #:notice 'error #:email email)])]))
+
+;; OIDC RP-initiated logout (end_session_endpoint). GET and POST both
+;; arrive here; the decision belongs to flow.rkt, the shaping here.
+(define (handle-logout ctx params)
+  (define outcome
+    (f:end-session! (context-store ctx) (context-ring ctx) params))
+  (cond
+    [(f:logout-redirect? outcome)
+     (define target (f:logout-redirect-uri outcome))
+     (define state (f:logout-redirect-state outcome))
+     (if target
+         (h:redirect-response
+          (if state (h:append-query target (list (cons 'state state))) target))
+         (h:signed-out-response))]
+    [(f:logout-failure? outcome)
+     (h:authorize-error-page (f:logout-failure-error outcome)
+                             (f:logout-failure-description outcome))]
+    [else (h:signed-out-response)]))
+
 ;; --- account page (mailed link) ---------------------------------------
 
 (define (login-events->rows store account-id)
@@ -609,6 +664,12 @@
      (if (bytes=? (request-method req) #"POST")
          (handle-reset-post ctx (bindings->params (request-bindings req)))
          (handle-reset-get ctx))]
+    [(equal? segments '("signup"))
+     (if (bytes=? (request-method req) #"POST")
+         (handle-signup-post ctx (bindings->params (request-bindings req)))
+         (h:signup-page-response))]
+    [(equal? segments '("logout"))
+     (handle-logout ctx (bindings->params (request-bindings req)))]
     [(equal? segments '("account"))
      (if (bytes=? (request-method req) #"POST")
          (handle-account-post ctx (bindings->params (request-bindings req)))

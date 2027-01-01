@@ -46,6 +46,10 @@
                       response?)]
   [utc-stamp (-> exact-nonnegative-integer? string?)]
   [reset-page-response (->* () (#:notice (or/c symbol? #f)) response?)]
+  [signup-page-response
+   (->* () (#:notice (or/c symbol? #f) #:email string?) response?)]
+  [signup-done-response (-> string? response?)]
+  [signed-out-response (->* () (#:client (or/c string? #f)) response?)]
   [account-link-form-response (->* () (#:notice (or/c symbol? #f)) response?)]
   [account-page-response
    (->* (string? list? string?) (#:notice (or/c symbol? #f)) response?)]
@@ -74,6 +78,7 @@
    'token_endpoint (string-append issuer "/token")
    'jwks_uri (string-append issuer "/jwks")
    'userinfo_endpoint (string-append issuer "/userinfo")
+   'end_session_endpoint (string-append issuer "/logout")
    'response_types_supported '("code")
    'subject_types_supported '("public")
    'id_token_signing_alg_values_supported '("EdDSA")
@@ -272,7 +277,10 @@
    "class=\"primary\">登录</button>"
    "<button type=\"submit\" name=\"intent\" value=\"send\" "
    "class=\"secondary\">发送验证码</button>"
-   "</form></main></body></html>\n"))
+   "</form>"
+   "<p class=\"hint\">第一次使用？<a href=\"/signup\">创建账号</a>"
+   "　忘记密码？<a href=\"/reset\">重置密码</a></p>"
+   "</main></body></html>\n"))
 
 (define (login-form-response action-url request #:error [error #f])
   (response/full
@@ -409,6 +417,10 @@
      "<p class=\"notice ok\" role=\"status\">已启用该账号。</p>"]
     [(eq? notice 'deleted)
      "<p class=\"notice ok\" role=\"status\">已删除该账号及其令牌。</p>"]
+    [(eq? notice 'exists)
+     "<p class=\"notice error\" role=\"alert\">该邮箱已经注册过了，请直接登录；忘记密码可在登录页重置。</p>"]
+    [(eq? notice 'register-ok)
+     "<p class=\"notice ok\" role=\"status\">账号已创建。</p>"]
     [else "<p class=\"notice error\" role=\"alert\">操作失败，请重试。</p>"]))
 
 ;; --- password reset ---------------------------------------------------
@@ -438,6 +450,65 @@
 
 (define (reset-page-response #:notice [notice #f])
   (html-response (reset-page-html #:notice notice)))
+
+;; --- registration (self-service) --------------------------------------
+
+;; Same two-step shape as the reset page — the mailbox proves the address,
+;; the code carries the proof — so the form stays a single screen.
+(define (signup-page-html #:notice [notice #f] #:email [email ""])
+  (page-html
+   "创建账号"
+   (string-append
+    "<main class=\"card\">"
+    "<h1>创建账号</h1>"
+    "<p class=\"sub\">用邮箱接收验证码，再设置密码。"
+    "已有账号？<a href=\"/authorize\">去登录</a></p>"
+    (notice-html notice)
+    "<form method=\"post\" action=\"/signup\">"
+    "<label>邮箱<input type=\"email\" name=\"email\" required "
+    "autocomplete=\"username\" value=\"" (html-escape email) "\"></label>"
+    "<label>验证码<input name=\"code\" inputmode=\"numeric\" "
+    "autocomplete=\"one-time-code\">"
+    "<span class=\"hint\">先点下方「发送验证码」</span></label>"
+    "<label>密码<input type=\"password\" name=\"password\" "
+    "autocomplete=\"new-password\" minlength=\"10\">"
+    "<span class=\"hint\">至少 10 个字符</span></label>"
+    "<button type=\"submit\" name=\"intent\" value=\"signup\" class=\"primary\">"
+    "创建账号</button>"
+    "<button type=\"submit\" name=\"intent\" value=\"send\" class=\"secondary\">"
+    "发送验证码</button>"
+    "</form></main>")))
+
+(define (signup-page-response #:notice [notice #f] #:email [email ""])
+  (html-response (signup-page-html #:notice notice #:email email)))
+
+(define (signup-done-response email)
+  (html-response
+   (page-html
+    "账号已创建"
+    (string-append
+     "<main class=\"card\">"
+     "<h1>账号已创建</h1>"
+     "<p class=\"sub\">" (html-escape email)
+     " 现在可以回到应用继续登录。</p>"
+     "<p class=\"hint\">已有会话的应用无需操作，直接重新发起登录即可。</p>"
+     "</main>"))))
+
+;; RP-initiated logout with no post_logout_redirect_uri: there is nowhere
+;; to send the browser, so it lands here.
+(define (signed-out-response #:client [client #f])
+  (html-response
+   (page-html
+    "已退出登录"
+    (string-append
+     "<main class=\"card\">"
+     "<h1>已退出登录</h1>"
+     "<p class=\"sub\">"
+     (if client
+         (string-append "已按 " (html-escape client) " 的要求退出登录。")
+         "已退出登录。")
+     "再访问应用时会重新要求登录。</p>"
+     "</main>"))))
 
 ;; --- account page (mailed link) ---------------------------------------
 

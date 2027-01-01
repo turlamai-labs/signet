@@ -11,7 +11,8 @@
 3. **OIDC 门面**：discovery 文档、授权端点（登录页 + PKCE S256 强制）、token 端点（EdDSA 签发 ID token，jose ed25519）、JWKS 端点（kid 轮换窗口）、logout。
 4. **存储**：SQLite（家族先例：casdoor/commerce 同款），schema 带版本表。
 5. **运维**：单 systemd 服务、结构化日志、密钥从本地受控文件读（不进仓）。落地形态见 `deploy/`（unit、env 模板、`operations.md` 运维手册：备份恢复、密钥轮换窗口、审计查询、Casdoor 回滚演练）。管理动作的大部分仍在 `examples/signetctl.rkt`，每个改动写 `admin-*` 审计；`/admin` 是只做账号禁用/启用/删除 + 只读列表的后台（密码 + 邮件码双因素、服务端会话、csrf），`is_admin` 只由 CLI `set-admin` 授予。
-6. **自助**：`/reset`（邮件码改密）与 `/account`（签名邮件链接看最近登录、所有设备退出登录）。两者都不需要登录，都拒绝已禁用账号。
+6. **自助**：`/signup`（邮件码自助注册：地址先占位为无密码行，兑换码才落密码）、`/reset`（邮件码改密）与 `/account`（签名邮件链接看最近登录、所有设备退出登录）。都不需要登录，都拒绝已禁用账号；注册码不能改写已有密码。
+7. **登出**：`/logout` 作为 OIDC `end_session_endpoint`（discovery 公布）——要求本签发方签出、且受众是已注册客户端的 `id_token_hint`，撤销该账号 bearer 令牌后才跳转；`post_logout_redirect_uri` 必须属于同一客户端，否则不跳转。
 
 ## 后置（不阻塞 casdoor 替换）
 
