@@ -39,7 +39,31 @@
    (->* (string? string?)
         (#:description string? #:status (or/c 400 401))
         response?)]
-  [login-error-text (-> symbol? string?)]))
+  [login-error-text (-> symbol? string?)]
+  [html-escape (-> any/c string?)]
+  [page-html (-> string? string? string?)]
+  [html-response (->* (string?) (#:status exact-nonnegative-integer?)
+                      response?)]
+  [utc-stamp (-> exact-nonnegative-integer? string?)]
+  [reset-page-response (->* () (#:notice (or/c symbol? #f)) response?)]
+  [account-link-form-response (->* () (#:notice (or/c symbol? #f)) response?)]
+  [account-page-response
+   (->* (string? list? string?) (#:notice (or/c symbol? #f)) response?)]
+  [admin-login-response (->* () (#:notice (or/c symbol? #f)) response?)]
+  [admin-page-response
+   (->* (string? list? list? list? string?) (#:notice (or/c symbol? #f))
+        response?)]))
+
+(define (account-link-form-response #:notice [notice #f])
+  (html-response (account-link-form-html #:notice notice)))
+
+(define (account-page-response email events token #:notice [notice #f])
+  (html-response (account-page-html email events token #:notice notice)))
+
+(define (admin-page-response admin-email accounts clients audits csrf
+                             #:notice [notice #f])
+  (html-response (admin-page-html admin-email accounts clients audits csrf
+                                  #:notice notice)))
 
 ;; The discovery document (OIDC Discovery 1.0 section 3): every field
 ;; oidc-client validates plus the endpoints this facade serves.
@@ -192,7 +216,28 @@
    "color:#374151}"
    ".secondary:hover{border-color:#9aa1ab}"
    "@media(prefers-color-scheme:dark){.secondary{border-color:#3a4150;"
-   "color:#c9d1d9}}"))
+   "color:#c9d1d9}}"
+   ;; Wider shell for the tables (account page and admin console).
+   ".card.wide{max-width:860px}"
+   "h2{font-size:15px;font-weight:600;margin-top:28px}"
+   "table{width:100%;border-collapse:collapse;font-size:14px;margin-top:10px}"
+   "th{text-align:left;font-weight:600;font-size:13px;color:#57606a;"
+   "padding:8px 6px;border-bottom:1px solid #e5e8eb}"
+   "td{padding:9px 6px;border-bottom:1px solid #f0f2f4;vertical-align:middle}"
+   "@media(prefers-color-scheme:dark){th{color:#9aa1ab;border-color:#2f3542}"
+   "td{border-color:#262b35}}"
+   ".mini{width:auto;margin:0;padding:5px 11px;font-size:13px;"
+   "border-radius:6px}"
+   ".danger{background:rgba(220,38,38,.06);border:1px solid "
+   "rgba(220,38,38,.3);color:#c2372f}"
+   ".danger:hover{background:rgba(220,38,38,.12)}"
+   "@media(prefers-color-scheme:dark){.danger{color:#f87171;"
+   "border-color:rgba(248,113,113,.4)}}"
+   ".pill{display:inline-block;font-size:12px;line-height:18px;"
+   "padding:0 8px;border-radius:999px;background:rgba(47,111,237,.1);"
+   "color:#2f6fed}"
+   ".tools{display:flex;gap:6px;flex-wrap:wrap}"
+   ".muted{color:#8b929c}"))
 
 ;; A single form, no client-side code. The only dynamic values are the
 ;; action URL (our own issuer-relative path), the signed request token
@@ -290,3 +335,244 @@
                        (string-append "Bearer error=\"invalid_token\", "
                                       "error_description=\"" description "\""))))
    (list #"{}")))
+
+;; --- self-service and admin pages -------------------------------------
+
+;; Everything on these pages that came from a database row passes through
+;; here: addresses and user agents are attacker-controlled strings in the
+;; general case, and a device label is exactly the kind of thing a hostile
+;; client would love to make a browser run.
+(define (html-escape s)
+  (apply string-append
+         (for/list ([c (in-string (format "~a" (or s "")))])
+           (case c
+             [(#\<) "&lt;"]
+             [(#\>) "&gt;"]
+             [(#\&) "&amp;"]
+             [(#\") "&quot;"]
+             [(#\') "&#39;"]
+             [else (string c)]))))
+
+(define (two-digit n) (if (< n 10) (string-append "0" (number->string n))
+                          (number->string n)))
+
+(define (utc-stamp seconds)
+  (define d (seconds->date seconds #f))
+  (string-append (number->string (date-year d)) "-"
+                 (two-digit (date-month d)) "-"
+                 (two-digit (date-day d)) " "
+                 (two-digit (date-hour d)) ":"
+                 (two-digit (date-minute d)) " UTC"))
+
+(define (page-html title body)
+  (string-append
+   "<!DOCTYPE html>\n<html lang=\"zh\"><head><meta charset=\"utf-8\">"
+   "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+   "<title>" title "</title><style>" page-css "</style></head><body>"
+   body "</body></html>\n"))
+
+(define (html-response content #:status [status 200])
+  (response/full status #"OK" (current-seconds)
+                 #"text/html; charset=utf-8" '()
+                 (list (string->bytes/utf-8 content))))
+
+(define (notice-html notice)
+  (cond
+    [(not notice) ""]
+    [(eq? notice 'ok)
+     "<p class=\"notice ok\" role=\"status\">链接已发送，请查收邮件。</p>"]
+    [(eq? notice 'sent)
+     "<p class=\"notice ok\" role=\"status\">验证码已发送，请查收邮件。</p>"]
+    [(eq? notice 'reset-ok)
+     "<p class=\"notice ok\" role=\"status\">密码已更新，所有设备已退出登录。请回应用重新登录。</p>"]
+    [(eq? notice 'revoked)
+     "<p class=\"notice ok\" role=\"status\">已让所有设备退出登录。</p>"]
+    [(eq? notice 'bad-code)
+     "<p class=\"notice error\" role=\"alert\">验证码不正确或已过期，请重新获取。</p>"]
+    [(eq? notice 'weak-password)
+     "<p class=\"notice error\" role=\"alert\">密码太短：至少 10 个字符。</p>"]
+    [(eq? notice 'link-bad)
+     "<p class=\"notice error\" role=\"alert\">链接无效或已过期，请重新申请。</p>"]
+    [(eq? notice 'admin-bad)
+     "<p class=\"notice error\" role=\"alert\">邮箱、密码或验证码不正确，或该账号不是管理员。</p>"]
+    [(eq? notice 'csrf)
+     "<p class=\"notice error\" role=\"alert\">表单已过期，请重新登录后再操作。</p>"]
+    [(eq? notice 'self)
+     "<p class=\"notice error\" role=\"alert\">不能对自己执行禁用或删除。</p>"]
+    [(eq? notice 'confirm)
+     "<p class=\"notice error\" role=\"alert\">删除需要二次确认。</p>"]
+    [(eq? notice 'not-found)
+     "<p class=\"notice error\" role=\"alert\">找不到该账号。</p>"]
+    [(eq? notice 'disabled)
+     "<p class=\"notice ok\" role=\"status\">已禁用该账号。</p>"]
+    [(eq? notice 'enabled)
+     "<p class=\"notice ok\" role=\"status\">已启用该账号。</p>"]
+    [(eq? notice 'deleted)
+     "<p class=\"notice ok\" role=\"status\">已删除该账号及其令牌。</p>"]
+    [else "<p class=\"notice error\" role=\"alert\">操作失败，请重试。</p>"]))
+
+;; --- password reset ---------------------------------------------------
+
+(define (reset-page-html #:notice [notice #f])
+  (page-html
+   "重置密码"
+   (string-append
+    "<main class=\"card\">"
+    "<h1>重置密码</h1>"
+    "<p class=\"sub\">先用邮箱接收验证码，再设置新密码。</p>"
+    (notice-html notice)
+    "<form method=\"post\" action=\"/reset\">"
+    "<label>邮箱<input type=\"email\" name=\"email\" required "
+    "autocomplete=\"username\"></label>"
+    "<label>验证码<input name=\"code\" inputmode=\"numeric\" "
+    "autocomplete=\"one-time-code\">"
+    "<span class=\"hint\">先点下方「发送验证码」</span></label>"
+    "<label>新密码<input type=\"password\" name=\"password\" "
+    "autocomplete=\"new-password\" minlength=\"10\">"
+    "<span class=\"hint\">至少 10 个字符；建议用一句只有您记得的话</span></label>"
+    "<button type=\"submit\" name=\"intent\" value=\"reset\" class=\"primary\">"
+    "设置新密码</button>"
+    "<button type=\"submit\" name=\"intent\" value=\"send\" class=\"secondary\">"
+    "发送验证码</button>"
+    "</form></main>")))
+
+(define (reset-page-response #:notice [notice #f])
+  (html-response (reset-page-html #:notice notice)))
+
+;; --- account page (mailed link) ---------------------------------------
+
+(define (account-link-form-html #:notice [notice #f])
+  (page-html
+   "账户设备"
+   (string-append
+    "<main class=\"card\">"
+    "<h1>查看登录设备</h1>"
+    "<p class=\"sub\">向您的邮箱发送一个 15 分钟有效的链接。</p>"
+    (notice-html notice)
+    "<form method=\"post\" action=\"/account\">"
+    "<label>邮箱<input type=\"email\" name=\"email\" required "
+    "autocomplete=\"username\"></label>"
+    "<button type=\"submit\" name=\"intent\" value=\"send\" class=\"primary\">"
+    "发送链接</button>"
+    "</form>"
+    "<p class=\"hint\">忘记密码？<a href=\"/reset\">重置密码</a></p>"
+    "</main>")))
+
+(define (account-page-html email events token #:notice [notice #f])
+  (define rows
+    (if (null? events)
+        "<tr><td colspan=\"3\" class=\"muted\">暂无登录记录。</td></tr>"
+        (apply
+         string-append
+         (for/list ([e (in-list events)])
+           (format "<tr><td>~a</td><td>~a</td><td class=\"muted\">~a</td></tr>"
+                   (utc-stamp (hash-ref e 'at))
+                   (html-escape (hash-ref e 'device))
+                   (html-escape (or (hash-ref e 'client #f) "—")))))))
+  (page-html
+   "账户设备"
+   (string-append
+    "<main class=\"card wide\">"
+    "<h1>账户</h1>"
+    "<p class=\"sub\">" (html-escape email) "</p>"
+    (notice-html notice)
+    "<h2>最近登录</h2>"
+    "<table><thead><tr><th>时间</th><th>设备</th><th>应用</th></tr></thead>"
+    "<tbody>" rows "</tbody></table>"
+    "<form method=\"post\" action=\"/account\">"
+    "<input type=\"hidden\" name=\"t\" value=\"" (html-escape token) "\">"
+    "<button type=\"submit\" name=\"action\" value=\"revoke-all\" "
+    "class=\"danger\">所有设备退出登录</button>"
+    "</form>"
+    "<p class=\"hint\">修改密码请使用 <a href=\"/reset\">重置密码</a>；"
+    "此链接 15 分钟后失效。</p>"
+    "</main>")))
+
+;; --- admin console ----------------------------------------------------
+
+(define (admin-login-html #:notice [notice #f])
+  (page-html
+   "管理后台"
+   (string-append
+    "<main class=\"card\">"
+    "<h1>管理后台</h1>"
+    "<p class=\"sub\">需要密码与邮箱验证码两项。</p>"
+    (notice-html notice)
+    "<form method=\"post\" action=\"/admin/login\">"
+    "<label>邮箱<input type=\"email\" name=\"email\" required "
+    "autocomplete=\"username\"></label>"
+    "<label>密码<input type=\"password\" name=\"password\" "
+    "autocomplete=\"current-password\"></label>"
+    "<label>验证码<input name=\"code\" inputmode=\"numeric\" "
+    "autocomplete=\"one-time-code\">"
+    "<span class=\"hint\">在登录页申请「发送验证码」即可收到</span></label>"
+    "<button type=\"submit\" class=\"primary\">登录</button>"
+    "</form></main>")))
+
+(define (admin-login-response #:notice [notice #f])
+  (html-response (admin-login-html #:notice notice)))
+
+(define (yes-no b) (if b "是" "否"))
+
+(define (admin-account-row a csrf)
+  (define email (hash-ref a 'email))
+  (string-append
+   "<tr><td>" (html-escape email) "</td>"
+   "<td>" (yes-no (hash-ref a 'verified?)) "</td>"
+   "<td>" (yes-no (hash-ref a 'disabled?)) "</td>"
+   "<td>" (yes-no (hash-ref a 'admin?)) "</td>"
+   "<td><div class=\"tools\">"
+   (if (hash-ref a 'disabled?)
+       (format "<form method=\"post\" action=\"/admin/action\"><input type=\"hidden\" name=\"csrf\" value=\"~a\"><input type=\"hidden\" name=\"email\" value=\"~a\"><button class=\"mini secondary\" name=\"action\" value=\"enable\">启用</button></form>"
+               csrf (html-escape email))
+       (format "<form method=\"post\" action=\"/admin/action\"><input type=\"hidden\" name=\"csrf\" value=\"~a\"><input type=\"hidden\" name=\"email\" value=\"~a\"><button class=\"mini secondary\" name=\"action\" value=\"disable\">禁用</button></form>"
+               csrf (html-escape email)))
+   (format "<form method=\"post\" action=\"/admin/action\"><input type=\"hidden\" name=\"csrf\" value=\"~a\"><input type=\"hidden\" name=\"email\" value=\"~a\"><input type=\"hidden\" name=\"confirm\" value=\"delete\"><button class=\"mini danger\" name=\"action\" value=\"delete\">删除</button></form>"
+           csrf (html-escape email))
+   "</div></td></tr>"))
+
+(define (admin-page-html admin-email accounts clients audits csrf
+                         #:notice [notice #f])
+  (define account-rows
+    (if (null? accounts) "<tr><td colspan=\"5\" class=\"muted\">暂无账号。</td></tr>"
+        (apply string-append
+               (for/list ([a (in-list accounts)]) (admin-account-row a csrf)))))
+  (define client-rows
+    (if (null? clients) "<tr><td colspan=\"3\" class=\"muted\">暂无客户端。</td></tr>"
+        (apply string-append
+               (for/list ([c (in-list clients)])
+                 (format "<tr><td>~a</td><td>~a</td><td>~a</td></tr>"
+                         (html-escape (hash-ref c 'client-id))
+                         (html-escape (hash-ref c 'redirect-uris))
+                         (yes-no (hash-ref c 'secret?)))))))
+  (define audit-rows
+    (if (null? audits) "<tr><td colspan=\"4\" class=\"muted\">暂无记录。</td></tr>"
+        (apply string-append
+               (for/list ([a (in-list audits)])
+                 (format "<tr><td>~a</td><td>~a</td><td>~a</td><td class=\"muted\">~a</td></tr>"
+                         (utc-stamp (hash-ref a 'at))
+                         (html-escape (hash-ref a 'kind))
+                         (html-escape (or (hash-ref a 'account-id #f) "—"))
+                         (html-escape (or (hash-ref a 'detail #f) "—")))))))
+  (page-html
+   "管理后台"
+   (string-append
+    "<main class=\"card wide\">"
+    "<h1>管理后台</h1>"
+    "<p class=\"sub\">" (html-escape admin-email) " · <a href=\"/admin/logout\">退出登录</a></p>"
+    (notice-html notice)
+    "<h2>账号</h2>"
+    "<table><thead><tr><th>邮箱</th><th>已验证</th><th>已禁用</th>"
+    "<th>管理员</th><th>操作</th></tr></thead><tbody>"
+    account-rows "</tbody></table>"
+    "<p class=\"hint\">新增账号、改邮箱、发验证码、轮换密钥请用 signetctl；"
+    "后台只做封禁、解禁与删除。管理员标记只能在 CLI 设置。</p>"
+    "<h2>客户端</h2>"
+    "<table><thead><tr><th>client_id</th><th>redirect_uris</th>"
+    "<th>有密钥</th></tr></thead><tbody>"
+    client-rows "</tbody></table>"
+    "<h2>最近审计</h2>"
+    "<table><thead><tr><th>时间</th><th>类型</th><th>账号</th>"
+    "<th>详情</th></tr></thead><tbody>"
+    audit-rows "</tbody></table>"
+    "</main>")))

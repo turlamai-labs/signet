@@ -15,6 +15,7 @@
 ;;   set-email <email> <new-email>
 ;;   verify-email <email>
 ;;   disable <email>          enable <email>
+;;   set-admin <email> <on|off>
 ;;   delete-account <email> --yes
 ;;   list-accounts
 ;;   issue-code <email> <signup|reset|login> [--print]
@@ -81,7 +82,7 @@
 (define (usage)
   (eprintf "usage: signetctl <db> <action> [args] [flags]\n")
   (eprintf "actions: add-account set-password set-email verify-email disable enable\n")
-  (eprintf "         delete-account list-accounts issue-code\n")
+  (eprintf "         set-admin delete-account list-accounts issue-code\n")
   (eprintf "         add-client list-clients rotate-keyring list-keys retire-key\n")
   (eprintf "         audit-query\n"))
 
@@ -142,14 +143,29 @@
       (store-audit-add! st "admin-add-account" id email)
       (printf "account ~a added (id ~a)~n" email id)]
      [(list-accounts)
-      (printf "~a\t~a\t~a\t~a\t~a~n"
-              "id" "email" "verified" "disabled" "password")
+      (printf "~a\t~a\t~a\t~a\t~a\t~a~n"
+              "id" "email" "verified" "disabled" "admin" "password")
       (for ([a (in-list (store-account-list st))])
-        (printf "~a\t~a\t~a\t~a\t~a~n"
+        (printf "~a\t~a\t~a\t~a\t~a\t~a~n"
                 (account-id a) (account-email a)
                 (if (account-email-verified? a) "yes" "no")
                 (if (account-disabled? a) "yes" "no")
+                (if (account-admin? a) "yes" "no")
                 (if (account-password-hash a) "set" "-")))]
+     ;; set-admin <email> on|off: the console's only authorization flag,
+     ;; settable here and nowhere else.
+     [(set-admin) (need 2)
+      (define a (account-or-die (first pos)))
+      (define on?
+        (case (string->symbol (second pos))
+          [(on) #t]
+          [(off) #f]
+          [else (raise-user-error 'signetctl "set-admin takes on or off")]))
+      (store-account-set-admin! st (account-id a) on?)
+      (store-audit-add! st (if on? "admin-grant" "admin-revoke")
+                        (account-id a) (account-email a))
+      (printf "account ~a is ~a an admin~n"
+              (account-email a) (if on? "now" "no longer"))]
      [(set-password) (need 2)
       (define a (account-or-die (first pos)))
       (store-account-set-password-hash!

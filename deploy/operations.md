@@ -163,10 +163,21 @@ racket -e '(require signet/password) (displayln (libcrypto-pbkdf2-available?))'
 | `database is locked` | 两个进程开着同一个 DB（比如 signetctl 和服务） | 只读类操作可以并存，写操作串行；不要跑第二个服务实例 |
 | 服务起不来 | `journalctl -u signet` 首行 | 先看 `SIGNET_DB` 目录权限（systemd `StateDirectory` 0700，用户必须是 `signet`） |
 
-## 为什么没有 Web 管理后台
+## 自助页面与管理后台
 
-账号个位数、一个运维者的阶段，管理后台是认证服务器上风险最高的面（管理员会话、CSRF、越权、审计留痕都要重做一遍），换来的能力接近零。Casdoor 带后台是因为它要卖给一堆组织、让非技术管理员自助。
+两处页面的边界固定，改动前先读这一节。
 
-现在走 SSH + CLI。触发重估的条件只有两个：出现非技术运维者，或者账号数上到几十、需要有人看审计。那时候也只做「账号管理 + 审计只读」，管理员强制 passkey 二次认证，单独子域，后台每个动作写审计表。
+**用户自助**（不需要登录）：
 
-比管理后台更早需要的是用户自助（改密、看登录设备）——那不需要管理员界面，登录页 + 邮件码就能闭环。
+- `/reset`：邮件码 → 设置新密码。码即是邮箱持有证明；成功后该账号所有 bearer 令牌立即失效，旧密码的会话一起结束。长度下限 10 字符（`password-acceptable?`），不设字符种类规则。
+- `/account`：向邮箱发一条 15 分钟有效的 EdDSA 签名链接（复用 token 签名密钥，`typ` 为 `account-link`，`kind` 为 `account`）。页面列出最近 20 次登录（User-Agent + client_id），一个按钮「所有设备退出登录」会删掉该账号全部 `access_token` 并写 `sessions-revoked` 审计。已签发的 ID token 仍按 5 分钟自然过期，这是无状态令牌的已知代价。
+
+**管理后台**（`/admin`）：
+
+- 登录要密码 + 邮件码两项，且账号必须 `is_admin`、未禁用；失败一律同形，只有审计行区分（`admin-login-ok` / `admin-login-fail` / `admin-login-throttled`）。
+- 会话落在 `admin_session` 表（只存令牌的 sha256），12 小时绝对过期，Cookie `signet_admin` 限 `/admin`、`HttpOnly`、`SameSite=Strict`，issuer 为 https 时加 `Secure`。每次表单 POST 带会话内 `csrf`。
+- 后台只做禁用 / 启用 / 删除和目标账号勾选，连带审计 `admin-disable` / `admin-enable` / `admin-delete-account`；管理员不能禁用或删除自己。加账号、改邮箱、发码、轮换密钥仍然只在 CLI。
+- `is_admin` 只能由 CLI 设置：`set-admin <email> on|off`（审计 `admin-grant` / `admin-revoke`）。后台没有任何路径能授予该标记；把某人的 `is_admin` 撤掉或 `disable` 之后，其会话在下一次请求即失效。
+- 后台没有单独的域名或端口；它与 OIDC 端点同源。若将来要放到单独子域，反向代理层加一条 host 规则即可，服务本身不需要改。
+
+管理员锁死时（忘记密码 / 丢邮箱）的恢复路径：SSH 到机器，`signetctl <db> set-password <email> <新密码>`，再 `issue-code <email> login --print` 拿到验证码登录后台；`set-admin <email> off` 可随时收回后台权限。
