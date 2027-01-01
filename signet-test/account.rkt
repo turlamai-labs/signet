@@ -273,3 +273,181 @@
               "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;")
 (check-equal? (h:html-escape #f) "")
 (check-equal? (h:utc-stamp 0) "1970-01-01 00:00 UTC")
+
+;; --- flow: registration ----------------------------------------------
+
+(let ([store (fresh-store!)])
+  (define now (current-seconds))
+  (define mails '())
+  (define (record! . args) (set! mails (cons args mails)))
+  (define (code-for email)
+    (define account (st:store-account-by-email store email))
+    (define-values (code _sends)
+      (cd:issue-code! store (st:account-id account) "signup"
+                      (lambda (c) (void)) #:now now))
+    code)
+
+  ;; The first request claims the address as an inert row: no password, so
+  ;; it cannot log in and the OAuth flow cannot hand it a grant.
+  (check-eq? (f:request-signup-code! store fake-sender "new@example.com"
+                                     #:now now #:send record!)
+             'ok)
+  (check-equal? (length mails) 1)
+  (define pending (st:store-account-by-email store "new@example.com"))
+  (check-pred st:account? pending)
+  (check-false (st:account-password-hash pending))
+  (check-false (st:account-email-verified? pending))
+
+  ;; A wrong code and a short password both leave the row inert.
+  (check-eq? (f:register! store "new@example.com" "000000" "good enough password"
+                          #:now now)
+             'bad-code)
+  (check-eq? (f:register! store "new@example.com" (code-for "new@example.com")
+                          "short" #:now now)
+             'weak-password)
+
+  (define password "good enough password")
+  (check-eq? (f:register! store "new@example.com" (code-for "new@example.com")
+                          password #:now now)
+             'ok)
+  (define account (st:store-account-by-email store "new@example.com"))
+  (check-true (pw:verify-password password (st:account-password-hash account)))
+  (check-true (st:account-email-verified? account))
+  (define kinds (map st:audit-event-kind (st:store-audit-list store #:limit 5)))
+  (check-true (and (member "signup-ok" kinds) #t))
+
+  ;; Registration never overwrites an existing password: a signup code must
+  ;; not double as a reset shortcut.
+  (check-eq? (f:request-signup-code! store fake-sender "new@example.com"
+                                     #:now now #:send record!)
+             'ok)
+  (check-eq? (f:register! store "new@example.com" "123456" "another good password"
+                          #:now now)
+             'exists)
+  (check-true (pw:verify-password password
+                                  (st:account-password-hash
+                                   (st:store-account-by-email store "new@example.com"))))
+
+  ;; Unknown and disabled addresses are refused the same way.
+  (check-eq? (f:register! store "ghost@example.com" "123456" "whatever password")
+             'unknown)
+  (st:store-account-set-disabled! store (st:account-id account) #t)
+  (check-eq? (f:register! store "new@example.com" "123456" "whatever password")
+             'disabled))
+
+;; --- flow: RP-initiated logout ---------------------------------------
+
+(let ([store (fresh-store!)])
+  (define ring (tok:make-keyring (list (tok:make-signet-key))))
+  (define now (current-seconds))
+  (define other-uri "https://other.example.com/bye")
+  (st:store-client-add! store "app" (list redirect-uri))
+  (st:store-client-add! store "other" (list other-uri))
+  (define id (make-account! store "bye@example.com"))
+  (define hint (tok:issue-id-token ring issuer (number->string id) "app" #:now now))
+
+  ;; Registered target: the redirect carries state through untouched.
+  (define ok (f:end-session! store ring
+                             `(("id_token_hint" . ,hint)
+                               ("post_logout_redirect_uri" . ,redirect-uri)
+                               ("state" . "s3"))))
+  (check-true (f:logout-redirect? ok))
+  (check-equal? (f:logout-redirect-uri ok) redirect-uri)
+  (check-equal? (f:logout-redirect-state ok) "s3")
+
+  ;; No hint, a forged hint, or a hint minted for someone else's audience:
+  ;; refused, and never redirected.
+  (check-true (f:logout-failure?
+               (f:end-session! store ring `(("post_logout_redirect_uri" . ,redirect-uri)))))
+  (check-true (f:logout-failure?
+               (f:end-session! store ring
+                               `(("id_token_hint" . ,(string-append hint "x"))
+                                 ("post_logout_redirect_uri" . ,redirect-uri)))))
+  (define foreign (tok:issue-id-token ring issuer (number->string id) "ghost-client"
+                                      #:now now))
+  (check-true (f:logout-failure?
+               (f:end-session! store ring
+                               `(("id_token_hint" . ,foreign)
+                                 ("post_logout_redirect_uri" . ,redirect-uri)))))
+
+  ;; A target registered to a different client is not a safe place to send
+  ;; this browser.
+  (define cross (f:end-session! store ring
+                                `(("id_token_hint" . ,hint)
+                                  ("post_logout_redirect_uri" . ,other-uri))))
+  (check-true (f:logout-failure? cross))
+  (check-equal? (f:logout-failure-error cross) "invalid_request")
+
+  ;; No target at all: a local page, still a successful sign-out.
+  (define quiet (f:end-session! store ring `(("id_token_hint" . ,hint))))
+  (check-true (f:logout-redirect? quiet))
+  (check-false (f:logout-redirect-uri quiet))
+
+  ;; Signing out drops the account's bearer tokens.
+  (define access
+    (cd:sha256-hex (string-append "token-" (number->string now))))
+  (st:store-access-token-add! store access id "app" "openid" (+ now 300))
+  (check-pred st:access-token?
+              (st:store-access-token-lookup store access now))
+  (f:end-session! store ring
+                  `(("id_token_hint" . ,hint)
+                    ("post_logout_redirect_uri" . ,redirect-uri)))
+  (check-false (st:store-access-token-lookup store access now)))
+
+;; --- service handlers: signup and logout pages -----------------------
+
+(let ([ctx (make-context!)])
+  (define store (s:context-store ctx))
+  (define ring (s:context-ring ctx))
+  (st:store-client-add! store "app" (list redirect-uri))
+  (define id (make-account! store "page@example.com"))
+  (define now (current-seconds))
+
+  (check-equal? (response-code (s:handle-signup-get ctx)) 200)
+  ;; Sending a code from the form reports back on the same page. Without
+  ;; SMTP credentials the context has no sender, so this asserts the page,
+  ;; not the mail.
+  (check-equal? (response-code
+                 (s:handle-signup-post ctx `(("intent" . "send")
+                                             ("email" . "fresh@example.com"))))
+                200)
+  ;; Creating the account lands on the done page. The address is claimed
+  ;; the way the form claims it, then the code is drawn as the form draws
+  ;; it.
+  (f:request-signup-code! store fake-sender "fresh@example.com" #:now now
+                          #:send (lambda args (void)))
+  (define fresh (st:store-account-by-email store "fresh@example.com"))
+  (define-values (fresh-code _sends)
+    (cd:issue-code! store (st:account-id fresh) "signup"
+                    (lambda (c) (void)) #:now now))
+  (check-equal? (response-code
+                 (s:handle-signup-post ctx `(("intent" . "signup")
+                                             ("email" . "fresh@example.com")
+                                             ("code" . ,fresh-code)
+                                             ("password" . "good enough password"))))
+                200)
+  (check-true (pw:verify-password
+               "good enough password"
+               (st:account-password-hash
+                (st:store-account-by-email store "fresh@example.com"))))
+
+  ;; Logout: a registered target redirects, an unregistered one is an error
+  ;; page, and a bare call renders the signed-out page.
+  (define hint (tok:issue-id-token ring issuer (number->string id) "app" #:now now))
+  (check-equal? (response-code
+                 (s:handle-logout ctx `(("id_token_hint" . ,hint)
+                                        ("post_logout_redirect_uri"
+                                         . ,redirect-uri))))
+                302)
+  (check-equal? (response-code
+                 (s:handle-logout ctx `(("id_token_hint" . ,hint)
+                                        ("post_logout_redirect_uri"
+                                         . "https://evil.example.com/x"))))
+                400)
+  (check-equal? (response-code (s:handle-logout ctx `(("id_token_hint" . ,hint))))
+                200))
+
+;; Discovery advertises the end-session endpoint the logout route serves.
+(check-equal? (hash-ref (h:discovery-document issuer) 'end_session_endpoint)
+              (string-append issuer "/logout"))
+
