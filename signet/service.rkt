@@ -27,6 +27,7 @@
   [load-config (->* () (#:getenv (-> string? (or/c string? #f))) config?)]
   [config-issuer (-> config? string?)]
   [config-port (-> config? exact-nonnegative-integer?)]
+  [config-mail-sender (-> config? (or/c m:mail-sender? #f))]
   [make-context (->* (config?) (#:send m:mail-send/c) context?)]
   [context? (-> any/c boolean?)]
   [context-store (-> context? st:store?)]
@@ -99,6 +100,20 @@
   (or (and from-file (positive? (string-length from-file)) from-file)
       (getenv "SIGNET_SMTP_PASS")))
 
+;; The mailer exists only when SMTP is configured (missing settings simply
+;; mean no mail leaves). Exported so the admin CLI mails through the same
+;; environment names instead of re-deriving them.
+(define (config-mail-sender cfg)
+  (and (config-smtp-host cfg)
+       (m:make-mail-sender
+        (config-smtp-host cfg)
+        (config-smtp-port cfg)
+        (or (config-smtp-user cfg) "")
+        (or (config-smtp-pass cfg) "")
+        #:hostname (config-smtp-hostname cfg)
+        #:from-address (config-smtp-from cfg)
+        #:from-name (config-smtp-from-name cfg))))
+
 ;; --- context ----------------------------------------------------------
 
 ;; One store, one keyring, one mailer per process. The keyring loads
@@ -122,15 +137,7 @@
            store (tok:signet-key-kid k) (jose:base64url-encode seed))
           (tok:make-keyring (list k)))))
   (context store ring
-           (and (config-smtp-host cfg)
-                (m:make-mail-sender
-                 (config-smtp-host cfg)
-                 (config-smtp-port cfg)
-                 (or (config-smtp-user cfg) "")
-                 (or (config-smtp-pass cfg) "")
-                 #:hostname (config-smtp-hostname cfg)
-                 #:from-address (config-smtp-from cfg)
-                 #:from-name (config-smtp-from-name cfg)))
+           (config-mail-sender cfg)
            send
            cfg))
 

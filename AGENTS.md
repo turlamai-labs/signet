@@ -10,7 +10,7 @@
 2. **凭证**：PBKDF2-HMAC-SHA256（纯 Racket，jose 原语，OWASP 迭代量）密码哈希；常量时间比较。
 3. **OIDC 门面**：discovery 文档、授权端点（登录页 + PKCE S256 强制）、token 端点（EdDSA 签发 ID token，jose ed25519）、JWKS 端点（kid 轮换窗口）、logout。
 4. **存储**：SQLite（家族先例：casdoor/commerce 同款），schema 带版本表。
-5. **运维**：单 systemd 服务、结构化日志、密钥从本地受控文件读（不进仓）。
+5. **运维**：单 systemd 服务、结构化日志、密钥从本地受控文件读（不进仓）。落地形态见 `deploy/`（unit、env 模板、`operations.md` 运维手册：备份恢复、密钥轮换窗口、审计查询、Casdoor 回滚演练）。不建 Web 管理后台：管理动作走 `examples/signetctl.rkt`，每个改动写 `admin-*` 审计；触发重估的条件只在手册里写一次。
 
 ## 后置（不阻塞 casdoor 替换）
 
