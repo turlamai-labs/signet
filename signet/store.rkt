@@ -29,6 +29,10 @@
    (-> store? exact-nonnegative-integer? void?)]
   [store-account-set-disabled!
    (-> store? exact-nonnegative-integer? boolean? void?)]
+  [store-account-list (-> store? (listof account?))]
+  [store-account-set-email!
+   (-> store? exact-nonnegative-integer? string? void?)]
+  [store-account-delete! (-> store? exact-nonnegative-integer? void?)]
   [account? (-> any/c boolean?)]
   [account-id (-> account? exact-nonnegative-integer?)]
   [account-email (-> account? string?)]
@@ -45,8 +49,21 @@
    (-> store? string? void?)]
   [store-audit-add!
    (-> store? string? (or/c exact-nonnegative-integer? #f) (or/c string? #f) void?)]
+  [store-audit-list
+   (->* (store?)
+        (#:kind (or/c string? #f)
+         #:account-id (or/c exact-nonnegative-integer? #f)
+         #:limit exact-nonnegative-integer?)
+        (listof audit-event?))]
+  [audit-event? (-> any/c boolean?)]
+  [audit-event-at (-> audit-event? exact-nonnegative-integer?)]
+  [audit-event-kind (-> audit-event? string?)]
+  [audit-event-account-id
+   (-> audit-event? (or/c exact-nonnegative-integer? #f))]
+  [audit-event-detail (-> audit-event? (or/c string? #f))]
   [store-client-add!
    (->* (store? string? (listof string?)) (#:secret (or/c string? #f)) void?)]
+  [store-client-list (-> store? (listof client?))]
   [store-client-lookup
    (-> store? string? (or/c client? #f))]
   [client? (-> any/c boolean?)]
@@ -76,6 +93,9 @@
   [store-signing-key-add!
    (-> store? string? string? void?)]
   [store-signing-keys (-> store? (listof (cons/c string? string?)))]
+  [store-signing-key-list
+   (-> store? (listof (cons/c string? exact-nonnegative-integer?)))]
+  [store-signing-key-retire! (-> store? string? void?)]
   [access-token? (-> any/c boolean?)]
   [access-token-account-id (-> access-token? exact-nonnegative-integer?)]
   [access-token-client-id (-> access-token? string?)]
@@ -170,6 +190,7 @@
 (struct client (id redirect-uris secret-hash))
 (struct auth-code (account-id redirect-uri scope nonce challenge method auth-time))
 (struct access-token (account-id client-id scope))
+(struct audit-event (at kind account-id detail))
 
 ;; Predicates over the stored booleans (the struct accessors carry
 ;; the raw 0/1-converted booleans; these name the intent).
@@ -254,6 +275,40 @@
 (define (store-account-set-disabled! st id disabled?)
   (exec st "UPDATE account SET disabled = ? WHERE id = ?" (if disabled? 1 0) id))
 
+;; Administration read-back: the CLI lists accounts in email order (the
+;; unique key), not insertion order.
+(define (store-account-list st)
+  (for/list ([row (in-list
+                   (call/store
+                    st
+                    (lambda ()
+                      (query-rows (store-db st)
+                                  "SELECT id, email, email_verified, password_hash,
+                                          disabled
+                                     FROM account ORDER BY email"))))])
+    (row->account row)))
+
+;; Changing the address moves the login identity. Duplicates are left to
+;; the UNIQUE constraint: whether a collision is an error to report or
+;; two accounts to merge is the caller's decision, not this layer's.
+(define (store-account-set-email! st id email)
+  (exec st "UPDATE account SET email = ? WHERE id = ?"
+        (string-downcase (string-trim email)) id))
+
+;; Deleting an account also removes the rows that would otherwise outlive
+;; it: live email codes, authorization codes and access tokens. Audit
+;; rows stay — they are the record that the account existed — and keep
+;; the numeric id; nothing joins back to it.
+(define (store-account-delete! st id)
+  (call/store
+   st
+   (lambda ()
+     (for ([table (in-list '("email_code" "auth_code" "access_token"))])
+       (query-exec (store-db st)
+                   (string-append "DELETE FROM " table " WHERE account_id = ?")
+                   id))
+     (query-exec (store-db st) "DELETE FROM account WHERE id = ?" id))))
+
 ;; --- email codes ------------------------------------------------------
 
 (define (store-code-add! st account-id purpose code-hash expires-at)
@@ -321,6 +376,34 @@
         (or account-id sql-null)
         (or detail sql-null)))
 
+;; Newest first, optionally narrowed by kind and account. The operations
+;; runbook reads this, so the order is the answer and the limit bounds
+;; the blast radius of a typo.
+(define (store-audit-list st #:kind [kind #f] #:account-id [account-id #f]
+                          #:limit [limit 500])
+  (define conditions
+    (append (if kind (list "kind = ?") '())
+            (if account-id (list "account_id = ?") '())))
+  (define sql
+    (string-append "SELECT at, kind, account_id, detail FROM audit"
+                   (if (null? conditions)
+                       ""
+                       (string-append " WHERE " (string-join conditions " AND ")))
+                   " ORDER BY id DESC LIMIT ?"))
+  (define params
+    (append (if kind (list kind) '())
+            (if account-id (list account-id) '())
+            (list limit)))
+  (for/list ([row (in-list
+                   (call/store
+                    st
+                    (lambda ()
+                      (apply query-rows (store-db st) sql params))))])
+    (audit-event (vector-ref row 0)
+                 (vector-ref row 1)
+                 (let ([a (vector-ref row 2)]) (if (sql-null? a) #f a))
+                 (let ([d (vector-ref row 3)]) (if (sql-null? d) #f d)))))
+
 ;; --- clients ----------------------------------------------------------
 
 ;; Confidential clients carry a server-generated high-entropy secret;
@@ -348,6 +431,20 @@
                (if (sql-null? (vector-ref row 2))
                    #f
                    (vector-ref row 2)))))
+
+;; Every registered relying party, in client-id order. Secrets are hashed
+;; at rest, so a listing can only report whether one exists.
+(define (store-client-list st)
+  (for/list ([row (in-list
+                   (call/store
+                    st
+                    (lambda ()
+                      (query-rows (store-db st)
+                                  "SELECT client_id, redirect_uris, client_secret_hash
+                                     FROM client ORDER BY client_id"))))])
+    (client (vector-ref row 0)
+            (string-split (vector-ref row 1) " ")
+            (if (sql-null? (vector-ref row 2)) #f (vector-ref row 2)))))
 
 ;; --- authorization codes ---------------------------------------------
 
@@ -431,3 +528,22 @@
 (define (store-signing-key-add! st kid seed)
   (exec st "INSERT INTO signing_key (kid, seed, created_at) VALUES (?, ?, ?)"
         kid seed (current-seconds)))
+
+;; Rotation bookkeeping: kid plus creation time, newest first, so an
+;; operator can see which key signs today and which ones are only inside
+;; their overlap window.
+(define (store-signing-key-list st)
+  (for/list ([row (in-list
+                   (call/store
+                    st
+                    (lambda ()
+                      (query-rows (store-db st)
+                                  "SELECT kid, created_at FROM signing_key
+                                    ORDER BY id DESC"))))])
+    (cons (vector-ref row 0) (vector-ref row 1))))
+
+;; Retiring ends a key's overlap window: tokens it signed stop validating
+;; (relying parties refetch JWKS, the retired kid simply disappears). The
+;; caller must keep at least one key — that check lives in the CLI.
+(define (store-signing-key-retire! st kid)
+  (exec st "DELETE FROM signing_key WHERE kid = ?" kid))

@@ -1,0 +1,33 @@
+[Unit]
+Description=signet — family identity provider (OIDC facade)
+Documentation=file:///opt/signet/deploy/operations.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=signet
+Group=signet
+EnvironmentFile=/etc/signet/env
+ExecStart=/usr/bin/racket -l signet/service
+Restart=always
+RestartSec=3
+
+# The database, its WAL journal and the Ed25519 seeds live in one
+# directory that only this user can read. StateDirectory= creates it 0700
+# and exports $STATE_DIRECTORY; point SIGNET_DB inside that path.
+StateDirectory=signet
+StateDirectoryMode=0700
+UMask=0077
+
+# The service needs no privileges past its own state directory: it dials
+# out to the SMTP relay, listens on loopback, and writes SQLite.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/signet
+
+[Install]
+WantedBy=multi-user.target
