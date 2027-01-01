@@ -33,12 +33,34 @@
   [store-account-set-email!
    (-> store? exact-nonnegative-integer? string? void?)]
   [store-account-delete! (-> store? exact-nonnegative-integer? void?)]
+  [store-account-set-admin!
+   (-> store? exact-nonnegative-integer? boolean? void?)]
   [account? (-> any/c boolean?)]
   [account-id (-> account? exact-nonnegative-integer?)]
   [account-email (-> account? string?)]
   [account-email-verified? (-> account? boolean?)]
   [account-password-hash (-> account? (or/c string? #f))]
   [account-disabled? (-> account? boolean?)]
+  [account-admin? (-> account? boolean?)]
+  [store-login-event-add!
+   (-> store? exact-nonnegative-integer? (or/c string? #f) (or/c string? #f) void?)]
+  [store-login-events
+   (->* (store? exact-nonnegative-integer?) (#:limit exact-nonnegative-integer?)
+        (listof login-event?))]
+  [login-event? (-> any/c boolean?)]
+  [login-event-at (-> login-event? exact-nonnegative-integer?)]
+  [login-event-user-agent (-> login-event? (or/c string? #f))]
+  [login-event-client-id (-> login-event? (or/c string? #f))]
+  [store-account-tokens-revoke!
+   (-> store? exact-nonnegative-integer? exact-nonnegative-integer?)]
+  [store-admin-session-add!
+   (-> store? exact-nonnegative-integer? string? string? exact-nonnegative-integer? void?)]
+  [store-admin-session-lookup
+   (-> store? string? exact-nonnegative-integer? (or/c admin-session? #f))]
+  [store-admin-session-delete! (-> store? string? void?)]
+  [admin-session? (-> any/c boolean?)]
+  [admin-session-account-id (-> admin-session? exact-nonnegative-integer?)]
+  [admin-session-csrf (-> admin-session? string?)]
   [store-code-add!
    (-> store? exact-nonnegative-integer? string? string? exact-nonnegative-integer? void?)]
   [store-code-consume!
@@ -185,17 +207,45 @@
        seed TEXT NOT NULL,
        created_at INTEGER NOT NULL)"))
 
+;; Schema v4 adds the two screens the product needs past pure login: a
+;; login-event log (what "your devices" shows) and the admin console's
+;; server-side sessions. Additive only, like v2 and v3.
+(define schema-v4
+  '("INSERT OR IGNORE INTO schema_version (version) VALUES (4)"
+    ;; One row per successful login: the raw user agent is the label the
+    ;; account page shows, and it never leaves the owner's own view.
+    "CREATE TABLE IF NOT EXISTS login_event (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       account_id INTEGER NOT NULL REFERENCES account(id),
+       at INTEGER NOT NULL,
+       user_agent TEXT,
+       client_id TEXT)"
+    ;; Admin console sessions: the cookie carries an opaque token, only its
+    ;; hash rests here. csrf is the per-session form token.
+    "CREATE TABLE IF NOT EXISTS admin_session (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       account_id INTEGER NOT NULL REFERENCES account(id),
+       token_hash TEXT NOT NULL UNIQUE,
+       csrf TEXT NOT NULL,
+       expires_at INTEGER NOT NULL,
+       created_at INTEGER NOT NULL)"
+    "CREATE INDEX IF NOT EXISTS login_event_account ON login_event(account_id)"
+    "CREATE INDEX IF NOT EXISTS admin_session_token ON admin_session(token_hash)"))
+
 (struct store (db sema))
-(struct account (id email email-verified password-hash disabled))
+(struct account (id email email-verified password-hash disabled admin))
 (struct client (id redirect-uris secret-hash))
 (struct auth-code (account-id redirect-uri scope nonce challenge method auth-time))
 (struct access-token (account-id client-id scope))
 (struct audit-event (at kind account-id detail))
+(struct login-event (at user-agent client-id))
+(struct admin-session (account-id csrf expires-at))
 
 ;; Predicates over the stored booleans (the struct accessors carry
 ;; the raw 0/1-converted booleans; these name the intent).
 (define (account-email-verified? a) (account-email-verified a))
 (define (account-disabled? a) (account-disabled a))
+(define (account-admin? a) (account-admin a))
 
 ;; --- connection -------------------------------------------------------
 
@@ -218,9 +268,18 @@
     (query-exec db stmt))
   (for ([stmt (in-list schema-v3)])
     (query-exec db stmt))
+  ;; v3 databases gain the admin flag on open; the column is additive and
+  ;; existing accounts default to non-admin.
+  (unless (member "is_admin"
+                  (for/list ([col (in-list
+                                   (query-rows db "PRAGMA table_info(account)"))])
+                    (vector-ref col 1)))
+    (query-exec db "ALTER TABLE account ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0"))
+  (for ([stmt (in-list schema-v4)])
+    (query-exec db stmt))
   (define version
     (query-value db "SELECT MAX(version) FROM schema_version"))
-  (unless (= version 3)
+  (unless (= version 4)
     (error 'open-store! "unsupported store schema version ~a" version))
   (store db (make-semaphore 1)))
 
@@ -243,7 +302,13 @@
            (vector-ref row 1)
            (= 1 (vector-ref row 2))
            (if (sql-null? password-hash) #f password-hash)
-           (= 1 (vector-ref row 4))))
+           (= 1 (vector-ref row 4))
+           (= 1 (vector-ref row 5))))
+
+;; The account column list, so every read agrees on the shape row->account
+;; expects (a select that forgets is_admin would silently default admin to
+;; #f, which is the wrong way to be wrong).
+(define account-columns "id, email, email_verified, password_hash, disabled, is_admin")
 
 (define (store-account-add! st email password-hash)
 
@@ -255,15 +320,13 @@
 
 (define (store-account-by-email st email)
   (define row
-    (one st "SELECT id, email, email_verified, password_hash, disabled
-              FROM account WHERE email = ?"
+    (one st (string-append "SELECT " account-columns " FROM account WHERE email = ?")
          (string-downcase (string-trim email))))
   (and row (row->account row)))
 
 (define (store-account-by-id st id)
   (define row
-    (one st "SELECT id, email, email_verified, password_hash, disabled
-              FROM account WHERE id = ?" id))
+    (one st (string-append "SELECT " account-columns " FROM account WHERE id = ?") id))
   (and row (row->account row)))
 
 (define (store-account-set-password-hash! st id hash)
@@ -283,10 +346,15 @@
                     st
                     (lambda ()
                       (query-rows (store-db st)
-                                  "SELECT id, email, email_verified, password_hash,
-                                          disabled
-                                     FROM account ORDER BY email"))))])
+                                  (string-append "SELECT " account-columns
+                                                 " FROM account ORDER BY email")))))])
     (row->account row)))
+
+;; The admin flag is the console's only authorization decision; it is set
+;; from the CLI, never from the web surface.
+(define (store-account-set-admin! st id admin?)
+  (exec st "UPDATE account SET is_admin = ? WHERE id = ?"
+        (if admin? 1 0) id))
 
 ;; Changing the address moves the login identity. Duplicates are left to
 ;; the UNIQUE constraint: whether a collision is an error to report or
@@ -303,7 +371,8 @@
   (call/store
    st
    (lambda ()
-     (for ([table (in-list '("email_code" "auth_code" "access_token"))])
+     (for ([table (in-list '("email_code" "auth_code" "access_token"
+                             "login_event" "admin_session"))])
        (query-exec (store-db st)
                    (string-append "DELETE FROM " table " WHERE account_id = ?")
                    id))
@@ -547,3 +616,52 @@
 ;; caller must keep at least one key — that check lives in the CLI.
 (define (store-signing-key-retire! st kid)
   (exec st "DELETE FROM signing_key WHERE kid = ?" kid))
+
+;; --- login events (the "your devices" screen) -------------------------
+
+(define (store-login-event-add! st account-id user-agent client-id)
+  (exec st "INSERT INTO login_event (account_id, at, user_agent, client_id)
+            VALUES (?, ?, ?, ?)"
+        account-id (current-seconds)
+        (or user-agent sql-null) (or client-id sql-null)))
+
+;; Newest first: the account page reads the top rows only, and a million
+;; historical logins are not interesting to the owner of one account.
+(define (store-login-events st account-id #:limit [limit 20])
+  (for/list ([row (in-list
+                   (call/store
+                    st
+                    (lambda ()
+                      (query-rows (store-db st)
+                                  "SELECT at, user_agent, client_id FROM login_event
+                                    WHERE account_id = ? ORDER BY id DESC LIMIT ?"
+                                  account-id limit))))])
+    (login-event (vector-ref row 0)
+                 (let ([ua (vector-ref row 1)]) (if (sql-null? ua) #f ua))
+                 (let ([cid (vector-ref row 2)]) (if (sql-null? cid) #f cid)))))
+
+;; "Sign out everywhere": every bearer token of the account stops working
+;; now (already-issued ID tokens keep their 5-minute life, which is the
+;; accepted cost of stateless tokens). Returns how many were dropped.
+(define (store-account-tokens-revoke! st account-id)
+  (query-exec-count
+   st "DELETE FROM access_token WHERE account_id = ?" account-id))
+
+;; --- admin console sessions -------------------------------------------
+
+(define (store-admin-session-add! st account-id token-hash csrf expires-at)
+  (exec st "INSERT INTO admin_session (account_id, token_hash, csrf,
+                                       expires_at, created_at)
+            VALUES (?, ?, ?, ?, ?)"
+        account-id token-hash csrf expires-at (current-seconds)))
+
+(define (store-admin-session-lookup st token-hash now)
+  (define row
+    (one st "SELECT account_id, csrf, expires_at FROM admin_session
+              WHERE token_hash = ? AND expires_at > ?"
+         token-hash now))
+  (and row (admin-session (vector-ref row 0) (vector-ref row 1)
+                          (vector-ref row 2))))
+
+(define (store-admin-session-delete! st token-hash)
+  (exec st "DELETE FROM admin_session WHERE token_hash = ?" token-hash))

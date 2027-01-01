@@ -10,7 +10,8 @@
 2. **凭证**：PBKDF2-HMAC-SHA256（纯 Racket，jose 原语，OWASP 迭代量）密码哈希；常量时间比较。
 3. **OIDC 门面**：discovery 文档、授权端点（登录页 + PKCE S256 强制）、token 端点（EdDSA 签发 ID token，jose ed25519）、JWKS 端点（kid 轮换窗口）、logout。
 4. **存储**：SQLite（家族先例：casdoor/commerce 同款），schema 带版本表。
-5. **运维**：单 systemd 服务、结构化日志、密钥从本地受控文件读（不进仓）。落地形态见 `deploy/`（unit、env 模板、`operations.md` 运维手册：备份恢复、密钥轮换窗口、审计查询、Casdoor 回滚演练）。不建 Web 管理后台：管理动作走 `examples/signetctl.rkt`，每个改动写 `admin-*` 审计；触发重估的条件只在手册里写一次。
+5. **运维**：单 systemd 服务、结构化日志、密钥从本地受控文件读（不进仓）。落地形态见 `deploy/`（unit、env 模板、`operations.md` 运维手册：备份恢复、密钥轮换窗口、审计查询、Casdoor 回滚演练）。管理动作的大部分仍在 `examples/signetctl.rkt`，每个改动写 `admin-*` 审计；`/admin` 是只做账号禁用/启用/删除 + 只读列表的后台（密码 + 邮件码双因素、服务端会话、csrf），`is_admin` 只由 CLI `set-admin` 授予。
+6. **自助**：`/reset`（邮件码改密）与 `/account`（签名邮件链接看最近登录、所有设备退出登录）。两者都不需要登录，都拒绝已禁用账号。
 
 ## 后置（不阻塞 casdoor 替换）
 

@@ -19,6 +19,7 @@
          (prefix-in h: "http.rkt")
          (prefix-in st: "store.rkt")
          (prefix-in tok: "tokens.rkt")
+         (prefix-in ad: "admin.rkt")
          (prefix-in m: "mail.rkt"))
 
 (provide
@@ -35,8 +36,22 @@
   [context-send (-> context? m:mail-send/c)]
   [handle-authorize-get (-> context? (listof (cons/c string? string?))
                             response?)]
-  [handle-authorize-post (-> context? (listof (cons/c string? string?))
-                             response?)]
+  [handle-authorize-post (->* (context? (listof (cons/c string? string?)))
+                               (#:user-agent (or/c string? #f))
+                               response?)]
+  [handle-reset-get (-> context? response?)]
+  [handle-reset-post (-> context? (listof (cons/c string? string?)) response?)]
+  [handle-account-get (-> context? (listof (cons/c string? string?)) response?)]
+  [handle-account-post (-> context? (listof (cons/c string? string?)) response?)]
+  [handle-admin-get (->* (context? (listof (cons/c string? string?)))
+                         (#:cookie (or/c string? #f)) response?)]
+  [handle-admin-login (-> context? (listof (cons/c string? string?)) response?)]
+  [handle-admin-action (->* (context? (listof (cons/c string? string?)))
+                            (#:cookie (or/c string? #f)) response?)]
+  [handle-admin-logout (->* (context?) (#:cookie (or/c string? #f)) response?)]
+  [cookie-value (-> (or/c string? #f) string? (or/c string? #f))]
+  [admin-cookie-header (-> string? boolean? (listof header?))]
+  [admin-cookie-clear (-> boolean? (listof header?))]
   [handle-token (-> context? (listof (cons/c string? string?))
                     (or/c string? #f) response?)]
   [handle-userinfo (-> context? (or/c string? #f) response?)]
@@ -216,7 +231,7 @@
 ;; POST /authorize: intent=send mails a one-time code; intent=login
 ;; (the default) runs the credential step and either redirects with
 ;; the code or re-renders the form with a fixed-vocabulary error.
-(define (handle-authorize-post ctx params)
+(define (handle-authorize-post ctx params #:user-agent [user-agent #f])
   (define (ref key)
     (define hit (assoc key params string=?))
     (and hit (cdr hit)))
@@ -247,7 +262,8 @@
     [else
      (define result
        (f:login! store ring (or (ref "email") "")
-                 (ref "password") (ref "code") ar))
+                 (ref "password") (ref "code") ar
+                 #:user-agent user-agent))
      (if (f:code-redirect? result)
          (h:redirect-response
           (h:append-query
@@ -294,6 +310,279 @@
        (if token "the access token is unknown or expired"
            "an access token is required"))))
 
+;; --- cookies ----------------------------------------------------------
+
+;; "a=1; b=2" -> the value of b. Case-sensitive names, trimmed values.
+(define (cookie-value header name)
+  (and header
+       (for/or ([part (in-list (string-split header ";"))])
+         (define t (string-trim part))
+         (define eq (for/or ([c (in-string t)] [i (in-naturals)])
+                      (and (char=? c #\=) i)))
+         (and eq
+              (string=? (string-trim (substring t 0 eq)) name)
+              (substring t (add1 eq))))))
+
+;; The admin cookie is scoped to /admin, unreadable from script, and not
+;; sent cross-site. Secure rides only when the issuer is https so a local
+;; http run still works.
+(define (admin-cookie-header token secure?)
+  (list
+   (make-header
+    #"Set-Cookie"
+    (string->bytes/utf-8
+     (string-append "signet_admin=" token
+                    "; Path=/admin; HttpOnly; SameSite=Strict; Max-Age="
+                    (number->string ad:admin-session-ttl-seconds)
+                    (if secure? "; Secure" ""))))))
+
+(define (admin-cookie-clear secure?)
+  (list
+   (make-header
+    #"Set-Cookie"
+    (string->bytes/utf-8
+     (string-append "signet_admin=; Path=/admin; HttpOnly; "
+                    "SameSite=Strict; Max-Age=0"
+                    (if secure? "; Secure" ""))))))
+
+(define (https-issuer? ctx)
+  (string-prefix? (config-issuer (context-config ctx)) "https://"))
+
+;; --- password reset ---------------------------------------------------
+
+(define (handle-reset-get ctx)
+  (h:reset-page-response))
+
+(define (handle-reset-post ctx params)
+  (define (ref key)
+    (define hit (assoc key params string=?))
+    (and hit (cdr hit)))
+  (define store (context-store ctx))
+  (cond
+    [(string=? (or (ref "intent") "reset") "send")
+     (define outcome
+       (if (not (context-sender ctx))
+           'error
+           (with-handlers ([exn:fail?
+                            (lambda (e)
+                              (log-signet "reset mail failed: ~a" (exn-message e))
+                              'error)])
+             (f:request-reset-code! store (context-sender ctx)
+                                    (or (ref "email") "")
+                                    #:send (context-send ctx))
+             'sent)))
+     (h:reset-page-response #:notice outcome)]
+    [else
+     (define status
+       (f:reset-password! store (or (ref "email") "") (or (ref "code") "")
+                          (or (ref "password") "")))
+     (h:reset-page-response
+      #:notice (case status
+                 [(ok) 'reset-ok]
+                 [(bad-code) 'bad-code]
+                 [(weak-password) 'weak-password]
+                 [else 'error]))]))
+
+;; --- account page (mailed link) ---------------------------------------
+
+(define (login-events->rows store account-id)
+  (for/list ([e (in-list (st:store-login-events store account-id #:limit 20))])
+    (hasheq 'at (st:login-event-at e)
+            'device (or (st:login-event-user-agent e) "未知设备")
+            'client (st:login-event-client-id e))))
+
+(define (account-page-response ctx token account #:notice [notice #f])
+  (h:account-page-response
+   (st:account-email account)
+   (login-events->rows (context-store ctx) (st:account-id account))
+   token #:notice notice))
+
+;; The signed link in the query string is the whole credential; a bad or
+;; expired one falls back to the "mail me a link" form rather than a bare
+;; error.
+(define (handle-account-get ctx params)
+  (define (ref key)
+    (define hit (assoc key params string=?))
+    (and hit (cdr hit)))
+  (define store (context-store ctx))
+  (define token (ref "t"))
+  (define account-id
+    (and token (f:verify-account-link (context-ring ctx) token)))
+  (define account (and account-id (st:store-account-by-id store account-id)))
+  (cond
+    [(and account (not (st:account-disabled? account)))
+     (account-page-response ctx token account)]
+    [token (h:account-link-form-response #:notice 'link-bad)]
+    [else (h:account-link-form-response)]))
+
+(define (handle-account-post ctx params)
+  (define (ref key)
+    (define hit (assoc key params string=?))
+    (and hit (cdr hit)))
+  (define store (context-store ctx))
+  (define token (ref "t"))
+  (cond
+    [(and token (string=? (or (ref "action") "") "revoke-all"))
+     (define account-id
+       (f:verify-account-link (context-ring ctx) token))
+     (define account (and account-id (st:store-account-by-id store account-id)))
+     (cond
+       [(not account) (h:account-link-form-response #:notice 'link-bad)]
+       [else
+        (f:revoke-account-sessions! store account-id #:reason "account-page")
+        (account-page-response ctx token account #:notice 'revoked)])]
+    [else
+     (if (not (context-sender ctx))
+         (h:account-link-form-response #:notice 'error)
+         (with-handlers ([exn:fail?
+                          (lambda (e)
+                            (log-signet "account link mail failed: ~a"
+                                        (exn-message e))
+                            (h:account-link-form-response #:notice 'error))])
+           (f:request-account-link! store (context-ring ctx) (context-sender ctx)
+                                    (config-issuer (context-config ctx))
+                                    (or (ref "email") "")
+                                    #:send (context-send ctx))
+           (h:account-link-form-response #:notice 'ok)))]))
+
+;; --- admin console ----------------------------------------------------
+
+(define (admin-session-of ctx cookie)
+  (ad:admin-session-lookup (context-store ctx)
+                           (cookie-value cookie "signet_admin")))
+
+;; Fixed vocabulary, so the redirect target cannot become an echo.
+(define (admin-notice token)
+  (cond
+    [(not token) #f]
+    [(string=? token "disabled") 'disabled]
+    [(string=? token "enabled") 'enabled]
+    [(string=? token "deleted") 'deleted]
+    [(string=? token "self") 'self]
+    [(string=? token "not-found") 'not-found]
+    [(string=? token "confirm") 'confirm]
+    [(string=? token "csrf") 'csrf]
+    [else #f]))
+
+(define (redirect-to uri #:headers [headers '()])
+  (response/full 302 #"Found" (current-seconds)
+                 #"text/html; charset=utf-8"
+                 (append headers
+                         (list (make-header #"Location"
+                                            (string->bytes/utf-8 uri))))
+                 '()))
+
+(define (render-admin ctx session #:notice [notice #f])
+  (define store (context-store ctx))
+  (define account (st:store-account-by-id store
+                                          (st:admin-session-account-id session)))
+  (h:admin-page-response
+   (if account (st:account-email account) "(unknown)")
+   (for/list ([a (in-list (st:store-account-list store))])
+     (hasheq 'email (st:account-email a)
+             'verified? (st:account-email-verified? a)
+             'disabled? (st:account-disabled? a)
+             'admin? (st:account-admin? a)))
+   (for/list ([c (in-list (st:store-client-list store))])
+     (hasheq 'client-id (st:client-id c)
+             'redirect-uris (string-join (st:client-redirect-uris c) " ")
+             'secret? (and (st:client-secret-hash c) #t)))
+   (for/list ([e (in-list (st:store-audit-list store #:limit 50))])
+     (hasheq 'at (st:audit-event-at e)
+             'kind (st:audit-event-kind e)
+             'account-id (st:audit-event-account-id e)
+             'detail (st:audit-event-detail e)))
+   (st:admin-session-csrf session)
+   #:notice notice))
+
+(define (handle-admin-get ctx params #:cookie [cookie #f])
+  (define (ref key)
+    (define hit (assoc key params string=?))
+    (and hit (cdr hit)))
+  (define session (admin-session-of ctx cookie))
+  (cond
+    [(not session) (h:admin-login-response)]
+    [else (render-admin ctx session #:notice (admin-notice (ref "n")))]))
+
+(define (handle-admin-login ctx params)
+  (define (ref key)
+    (define hit (assoc key params string=?))
+    (and hit (cdr hit)))
+  (define store (context-store ctx))
+  (cond
+    [(string=? (or (ref "intent") "") "send")
+     (define outcome
+       (if (not (context-sender ctx))
+           'error
+           (with-handlers ([exn:fail?
+                            (lambda (e)
+                              (log-signet "admin code mail failed: ~a"
+                                          (exn-message e))
+                              'error)])
+             (f:request-login-code! store (context-sender ctx)
+                                    (or (ref "email") "")
+                                    #:send (context-send ctx))
+             'sent)))
+     (h:admin-login-response #:notice outcome)]
+    [else
+     (define admin-id
+       (ad:admin-login! store (or (ref "email") "") (or (ref "password") "")
+                        (or (ref "code") "")))
+     (cond
+       [(not admin-id) (h:admin-login-response #:notice 'admin-bad)]
+       [else
+        (define-values (token csrf) (ad:admin-session-open! store admin-id))
+        ;; csrf is unused here (it lives in the session row and rides the
+        ;; first dashboard render); bound for clarity of the call shape.
+        (void csrf)
+        (redirect-to "/admin"
+                     #:headers (admin-cookie-header token (https-issuer? ctx)))])]))
+
+(define (handle-admin-action ctx params #:cookie [cookie #f])
+  (define (ref key)
+    (define hit (assoc key params string=?))
+    (and hit (cdr hit)))
+  (define store (context-store ctx))
+  (define session (admin-session-of ctx cookie))
+  (cond
+    [(not session) (h:admin-login-response)]
+    [(not (string=? (or (ref "csrf") "") (st:admin-session-csrf session)))
+     (render-admin ctx session #:notice 'csrf)]
+    [else
+     (define self-id (st:admin-session-account-id session))
+     (define email (or (ref "email") ""))
+     (define account (st:store-account-by-email store email))
+     (define action (or (ref "action") ""))
+     (define (audit kind)
+       (st:store-audit-add! store kind self-id email))
+     (define outcome
+       (cond
+         [(not account) "not-found"]
+         [(and (= (st:account-id account) self-id)
+               (or (string=? action "disable") (string=? action "delete")))
+          "self"]
+         [(string=? action "disable")
+          (st:store-account-set-disabled! store (st:account-id account) #t)
+          (audit "admin-disable")
+          "disabled"]
+         [(string=? action "enable")
+          (st:store-account-set-disabled! store (st:account-id account) #f)
+          (audit "admin-enable")
+          "enabled"]
+         [(and (string=? action "delete")
+               (string=? (or (ref "confirm") "") "delete"))
+          (st:store-account-delete! store (st:account-id account))
+          (audit "admin-delete-account")
+          "deleted"]
+         [(string=? action "delete") "confirm"]
+         [else "bad-action"]))
+     (redirect-to (string-append "/admin?n=" outcome))]))
+
+(define (handle-admin-logout ctx #:cookie [cookie #f])
+  (ad:admin-session-close! (context-store ctx)
+                           (cookie-value cookie "signet_admin"))
+  (redirect-to "/admin" #:headers (admin-cookie-clear (https-issuer? ctx))))
+
 ;; --- routing ----------------------------------------------------------
 
 (define (not-found-response)
@@ -313,8 +602,32 @@
     [(equal? segments '("jwks")) (handle-jwks ctx)]
     [(equal? segments '("authorize"))
      (if (bytes=? (request-method req) #"POST")
-         (handle-authorize-post ctx (bindings->params (request-bindings req)))
+         (handle-authorize-post ctx (bindings->params (request-bindings req))
+                               #:user-agent (request-header-value req #"User-Agent"))
          (handle-authorize-get ctx (bindings->params (request-bindings req))))]
+    [(equal? segments '("reset"))
+     (if (bytes=? (request-method req) #"POST")
+         (handle-reset-post ctx (bindings->params (request-bindings req)))
+         (handle-reset-get ctx))]
+    [(equal? segments '("account"))
+     (if (bytes=? (request-method req) #"POST")
+         (handle-account-post ctx (bindings->params (request-bindings req)))
+         (handle-account-get ctx (bindings->params (request-bindings req))))]
+    [(equal? segments '("admin"))
+     (handle-admin-get ctx (bindings->params (request-bindings req))
+                       #:cookie (request-header-value req #"Cookie"))]
+    [(equal? segments '("admin" "login"))
+     (if (bytes=? (request-method req) #"POST")
+         (handle-admin-login ctx (bindings->params (request-bindings req)))
+         (h:admin-login-response))]
+    [(equal? segments '("admin" "action"))
+     (if (bytes=? (request-method req) #"POST")
+         (handle-admin-action ctx (bindings->params (request-bindings req))
+                              #:cookie (request-header-value req #"Cookie"))
+         (not-found-response))]
+    [(equal? segments '("admin" "logout"))
+     (handle-admin-logout ctx
+                          #:cookie (request-header-value req #"Cookie"))]
     [(equal? segments '("token"))
      (if (bytes=? (request-method req) #"POST")
          (handle-token ctx (bindings->params (request-bindings req))

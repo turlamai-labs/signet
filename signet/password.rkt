@@ -30,10 +30,20 @@
   [password-hash-encode (-> password-hash? string?)]
   [password-hash-parse (-> string? (or/c password-hash? #f))]
   [current-pbkdf2-backend (parameter/c (or/c 'auto 'pure 'libcrypto))]
-  [libcrypto-pbkdf2-available? (-> boolean?)]))
+  [libcrypto-pbkdf2-available? (-> boolean?)]
+  [minimum-password-length exact-positive-integer?]
+  [password-acceptable? (-> string? boolean?)]))
 
 ;; OWASP password-storage cheat sheet (PBKDF2-HMAC-SHA256, 2024).
 (define default-pbkdf2-iterations 600000)
+
+;; The only policy on the plaintext: a length floor. Composition rules
+;; (symbols, mixed case, rotation) buy nothing and cost memorability, so
+;; they are deliberately absent — the hash parameters carry the strength.
+(define minimum-password-length 10)
+
+(define (password-acceptable? s)
+  (and (string? s) (>= (string-length s) minimum-password-length)))
 
 (struct pbkdf2-hash (iterations salt dk) #:transparent)
 
