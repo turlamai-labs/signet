@@ -10,7 +10,7 @@
 ;; password-reset notices, nothing else (no HTML, no attachments, no
 ;; user-authored content: nothing to sanitize into an email).
 
-(require racket/contract net/smtp openssl)
+(require racket/contract racket/string net/smtp openssl)
 
 (provide
  (contract-out
@@ -25,6 +25,8 @@
    (->* (mail-sender? string? string? string?)
         (#:send mail-send/c)
         any)]
+  [compose-message-header
+   (-> string? string? string? string? string?)]
   [default-send mail-send/c]
   [mail-send/c contract?]))
 
@@ -53,6 +55,22 @@
       address
       (format "~a <~a>" display address)))
 
+;; net/smtp's smtp-send-message takes the header as ONE pre-composed
+;; string with CRLF line endings (it writes the value raw after DATA);
+;; passing a list would go out as the printed list — one mangled line,
+;; no parsable headers.
+(define (compose-message-header from-address from-display to subject)
+  (string-append
+   (string-join
+    (list (format "From: ~a" (from-header from-address from-display))
+          (format "To: ~a" to)
+          (format "Subject: ~a" subject)
+          "MIME-Version: 1.0"
+          "Content-Type: text/plain; charset=utf-8"
+          "Content-Transfer-Encoding: 8bit")
+    "\r\n")
+   "\r\n"))
+
 ;; Default transport: net/smtp over implicit TLS (ssl-connect in
 ;; secure mode replaces the TCP connect; no STARTTLS round trip).
 (define (default-send host port username password hostname
@@ -64,12 +82,7 @@
      host
      from-address
      (list to)
-     (list (format "From: ~a" (from-header from-address from-display))
-           (format "To: ~a" to)
-           (format "Subject: ~a" subject)
-           "MIME-Version: 1.0"
-           "Content-Type: text/plain; charset=utf-8"
-           "Content-Transfer-Encoding: 8bit")
+     (compose-message-header from-address from-display to subject)
      (list body)
      #:port-no port
      #:auth-user username

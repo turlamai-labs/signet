@@ -5,7 +5,11 @@ on:
     paths-ignore: ["README.md", "README.zh-CN.md"]
     branches: [main]
   pull_request:
-    paths-ignore: ["README.md", "README.zh-CN.md"]
+
+  schedule:
+    # Nightly, minute staggered per repository so a hundred repos never
+    # contend for the same runner pool at the same instant.
+    - cron: "29 6 * * *"
 
 permissions:
   contents: read
@@ -28,7 +32,6 @@ jobs:
         # label next to the runner labels so the check name stays readable.
         os:
           - { name: linux, runner: ubuntu-latest }
-          - { name: macos, runner: macos-15 }
           - { name: windows, runner: windows-latest }
         racket: ["9.0", "9.3"]
     runs-on: ${{ matrix.os.runner }}

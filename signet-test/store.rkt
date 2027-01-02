@@ -5,7 +5,7 @@
 ;; double-spend, expiry honored), throttle windows, audit rows and
 ;; client lookup.
 
-(require rackunit racket/system
+(require rackunit racket/list racket/system
          (prefix-in s: "../signet/store.rkt")
          "../signet/private/tmp.rkt")
 
@@ -75,10 +75,8 @@
 
 (s:store-audit-add! st "login-ok" id1 #f)
 (s:store-audit-add! st "code-sent" id2 "signup")
-;; Rows exist (audit-add! never errors and ids advance; count via a
-;; dedicated read back through the store API is added when admin
-;; queries land -- here the two inserts not raising is the behavior
-;; under test, plus a third kind to cover the detail path).
+;; Rows exist (audit-add! never errors and ids advance); the read-back
+;; path is exercised by the administration section below.
 (s:store-audit-add! st "lock" #f "a:1 at 5")
 
 ;; --- clients ----------------------------------------------------------
@@ -91,3 +89,60 @@
 (check-equal? (s:client-id c) "portal")
 (check-equal? (s:client-redirect-uris c)
               '("https://account.example/cb" "https://localhost:8300/cb"))
+
+;; --- administration ---------------------------------------------------
+
+;; Account listing: email order, and it reflects later edits.
+(define id3 (s:store-account-add! st "third@example.com" #f))
+(check-equal? (map s:account-email (s:store-account-list st))
+              '("second@example.com" "third@example.com" "user@example.com"))
+(s:store-account-set-email! st id3 "Third@Example.COM")
+(check-equal? (s:account-email (s:store-account-by-id st id3)) "third@example.com")
+;; A duplicate address is refused by the UNIQUE constraint, not merged.
+(check-exn exn:fail?
+ (lambda () (s:store-account-set-email! st id3 "user@example.com")))
+
+;; Client listing reports that a secret exists without revealing it.
+(s:store-client-add! st "device" '("https://localhost:8300/cb") #:secret "s3cret")
+(define listed (s:store-client-list st))
+(check-equal? (map s:client-id listed) '("device" "portal"))
+(check-true (for/or ([c (in-list listed)])
+              (and (string=? "device" (s:client-id c))
+                   (s:client-secret-hash c)
+                   #t)))
+(check-false (s:client-secret-hash (s:store-client-lookup st "portal")))
+
+;; Audit read-back: newest first, filters compose, the limit bounds.
+(check-equal? (map s:audit-event-kind (s:store-audit-list st #:kind "lock"))
+              '("lock"))
+(check-equal? (map s:audit-event-kind
+                   (s:store-audit-list st #:account-id id1 #:kind "login-ok"))
+              '("login-ok"))
+(check-equal? (length (s:store-audit-list st #:limit 2)) 2)
+(check-equal? (s:audit-event-kind (first (s:store-audit-list st))) "lock")
+(check-false (s:audit-event-detail (first (s:store-audit-list st #:kind "login-ok"))))
+(check-equal? (s:audit-event-detail (first (s:store-audit-list st #:kind "lock")))
+              "a:1 at 5")
+
+;; Deleting an account takes its live codes, authorization codes and
+;; access tokens with it, and leaves the audit trail alone.
+(define doomed (s:store-account-add! st "doomed@example.com" #f))
+(s:store-code-add! st doomed "login" "h1" (+ (current-seconds) 600))
+(s:store-auth-code-add! st doomed "portal" "https://account.example/cb"
+                        "openid" #f "chal" "S256" (current-seconds)
+                        (+ (current-seconds) 600) "auth-hash")
+(s:store-access-token-add! st "tok-hash" doomed "portal" "openid"
+                           (+ (current-seconds) 600))
+(s:store-account-delete! st doomed)
+(check-false (s:store-account-by-id st doomed))
+(check-false (s:store-code-consume! st doomed "login" "h1" (current-seconds)))
+(check-false (s:store-auth-code-consume! st "auth-hash" "portal" (current-seconds)))
+(check-false (s:store-access-token-lookup st "tok-hash" (current-seconds)))
+
+;; Signing keys: newest first, retirement removes exactly the named one.
+(s:store-signing-key-add! st "kid-old" "seed-old")
+(s:store-signing-key-add! st "kid-new" "seed-new")
+(check-equal? (map car (s:store-signing-key-list st)) '("kid-new" "kid-old"))
+(s:store-signing-key-retire! st "kid-old")
+(check-equal? (map car (s:store-signing-key-list st)) '("kid-new"))
+(check-equal? (map car (s:store-signing-keys st)) '("kid-new"))
