@@ -122,7 +122,14 @@
   [userinfo
    (->* (store:store? string?)
         (#:now exact-nonnegative-integer?)
-        (or/c hash? #f))]))
+        (or/c hash? #f))]
+  [introspect
+   (->* (store:store? string? (or/c string? #f) string?)
+        (#:now exact-nonnegative-integer?)
+        (or/c hash? oauth-failure?))]
+  [revoke!
+   (-> store:store? string? (or/c string? #f) string?
+       (or/c 'ok oauth-failure?))]))
 
 ;; RFC 6749 section 4.1.3 keeps authorization codes short-lived; the
 ;; code exists for one browser redirect, not for people.
@@ -486,6 +493,25 @@
      #:send send))
   'ok)
 
+;; --- client authentication --------------------------------------------
+
+;; One place decides whether a caller is a client, so the token, introspect
+;; and revoke endpoints cannot drift apart on what "authenticated" means.
+;; Returns 'no-client-id, 'unknown, 'bad-secret or the client record.
+(define (client-authenticate st client-id client-secret)
+  (cond
+    [(not (non-empty-string? client-id)) 'no-client-id]
+    [else
+     (define client (store:store-client-lookup st client-id))
+     (cond
+       [(not client) 'unknown]
+       [(and (store:client-secret-hash client)
+             (not (and client-secret
+                       (string=? (codes:sha256-hex client-secret)
+                                 (store:client-secret-hash client)))))
+        'bad-secret]
+       [else client])]))
+
 ;; --- token exchange ---------------------------------------------------
 
 ;; Two grants share the door: authorization_code (RFC 6749 4.1.3) and
@@ -500,18 +526,15 @@
     [(not (member grant '("authorization_code" "refresh_token")))
      (failure 400 "unsupported_grant_type"
               "supported grant types: authorization_code, refresh_token")]
-    [(not (non-empty-string? client-id))
-     (failure 401 "invalid_client" "client authentication required")]
     [else
-     (define client (store:store-client-lookup st client-id))
+     (define client (client-authenticate st client-id client-secret))
      (cond
-       [(not client)
+       [(eq? client 'no-client-id)
+        (failure 401 "invalid_client" "client authentication required")]
+       [(eq? client 'unknown)
         (store:store-audit-add! st "token-unknown-client" #f client-id)
         (failure 401 "invalid_client" "unknown client")]
-       [(and (store:client-secret-hash client)
-             (not (and client-secret
-                       (string=? (codes:sha256-hex client-secret)
-                                 (store:client-secret-hash client)))))
+       [(eq? client 'bad-secret)
         (store:store-audit-add! st "token-bad-client-auth" #f client-id)
         (failure 401 "invalid_client" "client authentication failed")]
        [(string=? grant "refresh_token")
@@ -698,6 +721,59 @@
   (store:store-audit-add! st "token-issued" account-id client-id)
   (token-success id-token access-token access-token-ttl-seconds scope
                  refresh-token))
+
+;; --- introspection and revocation (RFC 7662, RFC 7009) ----------------
+
+;; Only a confidential client may look at a token, and only at the tokens it
+;; was issued. A resource server that needs to validate bearer tokens is a
+;; client of its own; keeping the answer scoped to the issuer means a leaked
+;; client secret cannot inventory another product's sessions.
+(define (introspect st client-id client-secret token #:now [now (current-seconds)])
+  (define client (client-authenticate st client-id client-secret))
+  (cond
+    [(eq? client 'no-client-id)
+     (oauth-failure 401 "invalid_client" "client authentication required")]
+    [(or (eq? client 'unknown) (eq? client 'bad-secret))
+     (oauth-failure 401 "invalid_client" "client authentication failed")]
+    [(not (store:client-secret-hash client))
+     (oauth-failure 401 "invalid_client"
+                   "introspection requires a confidential client")]
+    [(not (non-empty-string? token))
+     (oauth-failure 400 "invalid_request" "token is required")]
+    [else
+     (define token-hash (codes:sha256-hex token))
+     (define row (store:store-access-token-lookup st token-hash now))
+     (cond
+       [(not row) (hasheq 'active #f)]
+       ;; Not this client's token: answer as if it does not exist.
+       [(not (string=? (store:access-token-client-id row) client-id))
+        (hasheq 'active #f)]
+       [else
+        (hasheq 'active #t
+                'token_type "Bearer"
+                'client_id (store:access-token-client-id row)
+                'sub (number->string (store:access-token-account-id row))
+                'scope (store:access-token-scope row)
+                'exp (store:access-token-expires-at row))])]))
+
+;; RFC 7009: the endpoint answers 200 whether or not the token existed, and
+;; never reveals whether it belonged to someone else. A refresh token takes
+;; its whole family with it.
+(define (revoke! st client-id client-secret token)
+  (define client (client-authenticate st client-id client-secret))
+  (cond
+    [(eq? client 'no-client-id)
+     (oauth-failure 401 "invalid_client" "client authentication required")]
+    [(or (eq? client 'unknown) (eq? client 'bad-secret))
+     (oauth-failure 401 "invalid_client" "client authentication failed")]
+    [(not (non-empty-string? token))
+     (oauth-failure 400 "invalid_request" "token is required")]
+    [else
+     (define token-hash (codes:sha256-hex token))
+     (define dropped (+ (store:store-access-token-revoke! st token-hash client-id)
+                        (store:store-refresh-token-revoke! st token-hash client-id)))
+     (store:store-audit-add! st "token-revoked" #f client-id)
+     'ok]))
 
 ;; --- userinfo ---------------------------------------------------------
 

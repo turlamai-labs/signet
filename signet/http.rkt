@@ -34,6 +34,8 @@
    (->* (string? string? exact-positive-integer? (or/c string? #f))
         (#:scope string? #:refresh-token (or/c string? #f)) hash?)]
   [userinfo-response (-> hash? response?)]
+  [introspection-response (-> hash? response?)]
+  [revocation-response (-> response?)]
   [bearer-unauthorized-response (-> string? response?)]
   [oauth-error-document
    (->* (string? string?) (#:description string?) hash?)]
@@ -81,12 +83,16 @@
    'jwks_uri (string-append issuer "/jwks")
    'userinfo_endpoint (string-append issuer "/userinfo")
    'end_session_endpoint (string-append issuer "/logout")
+   'introspection_endpoint (string-append issuer "/introspect")
+   'revocation_endpoint (string-append issuer "/revoke")
    'response_types_supported '("code")
    'subject_types_supported '("public")
    'id_token_signing_alg_values_supported '("EdDSA")
    'scopes_supported '("openid" "email" "offline_access")
    'token_endpoint_auth_methods_supported '("client_secret_basic"
                                             "none")
+   'introspection_endpoint_auth_methods_supported '("client_secret_basic")
+   'revocation_endpoint_auth_methods_supported '("client_secret_basic")
    'grant_types_supported '("authorization_code" "refresh_token")
    'claims_supported '("sub" "iss" "aud" "exp" "iat" "auth_time"
                        "nonce" "azp" "email" "email_verified")
@@ -98,6 +104,26 @@
    #"application/json; charset=utf-8"
    '()
    (list (string->bytes/utf-8 (jsexpr->string document)))))
+
+;; RFC 6749 section 5.1 and RFC 7662 section 2.2: responses that carry
+;; credentials must never be cached by a proxy or a browser.
+(define (no-store-headers)
+  (list (make-header #"Cache-Control" #"no-store")
+        (make-header #"Pragma" #"no-cache")))
+
+(define (credential-response document)
+  (response/full
+   200 #"OK" (current-seconds)
+   #"application/json; charset=utf-8"
+   (no-store-headers)
+   (list (string->bytes/utf-8 (jsexpr->string document)))))
+
+(define (introspection-response document)
+  (credential-response document))
+
+;; RFC 7009 section 2.2: an empty JSON object, always 200, never cached.
+(define (revocation-response)
+  (credential-response (hasheq)))
 
 (define (discovery-response issuer)
   (json-response (discovery-document issuer)))
@@ -339,7 +365,7 @@
 (define (token-success-response access-token token-type expires-in id-token
                                 #:scope [scope "openid"]
                                 #:refresh-token [refresh-token #f])
-  (json-response
+  (credential-response
    (token-success-document access-token token-type expires-in id-token
                            #:scope scope #:refresh-token refresh-token)))
 

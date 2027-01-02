@@ -122,6 +122,7 @@
   [access-token-account-id (-> access-token? exact-nonnegative-integer?)]
   [access-token-client-id (-> access-token? string?)]
   [access-token-scope (-> access-token? string?)]
+  [access-token-expires-at (-> access-token? exact-nonnegative-integer?)]
   ;; Refresh tokens are stored by hash and grouped into a family: one
   ;; family per login, one live member per family, rotation on use.
   [store-refresh-token-add!
@@ -137,6 +138,12 @@
   [store-refresh-token-live-count
    (-> store? exact-nonnegative-integer? exact-nonnegative-integer?
        exact-nonnegative-integer?)]
+  ;; RFC 7009 revocation: a client can only dispose of its own credentials,
+  ;; and only the token it actually holds (the hash is the credential).
+  [store-access-token-revoke!
+   (-> store? string? string? exact-nonnegative-integer?)]
+  [store-refresh-token-revoke!
+   (-> store? string? string? exact-nonnegative-integer?)]
   [refresh-token? (-> any/c boolean?)]
   [refresh-token-account-id (-> refresh-token? exact-nonnegative-integer?)]
   [refresh-token-client-id (-> refresh-token? string?)]
@@ -280,7 +287,7 @@
 (struct account (id email email-verified password-hash disabled admin))
 (struct client (id redirect-uris secret-hash))
 (struct auth-code (account-id redirect-uri scope nonce challenge method auth-time))
-(struct access-token (account-id client-id scope))
+(struct access-token (account-id client-id scope expires-at))
 ;; One row per refresh token ever issued. `family_id` ties every rotation
 ;; of one login together so a replayed ancestor can burn the descendants,
 ;; and `revoked_at` marks both rotation and explicit revocation — the two
@@ -630,12 +637,13 @@
 
 (define (store-access-token-lookup st token-hash now)
   (define row
-    (one st "SELECT account_id, client_id, scope FROM access_token
+    (one st "SELECT account_id, client_id, scope, expires_at FROM access_token
               WHERE token_hash = ? AND expires_at > ?"
          token-hash now))
   (and row (access-token (vector-ref row 0)
                          (vector-ref row 1)
-                         (vector-ref row 2))))
+                         (vector-ref row 2)
+                         (vector-ref row 3))))
 
 ;; --- refresh tokens ---------------------------------------------------
 
@@ -695,6 +703,22 @@
    st "SELECT COUNT(*) FROM refresh_token
         WHERE account_id = ? AND revoked_at IS NULL AND expires_at > ?"
    account-id now))
+
+;; RFC 7009: revoking a refresh token revokes the family it belongs to, and
+;; only when the caller is the client it was issued to. A mismatch is not an
+;; error — the endpoint always answers 200 — so it simply touches nothing.
+(define (store-refresh-token-revoke! st token-hash client-id)
+  (query-exec-count
+   st "UPDATE refresh_token SET revoked_at = ?
+        WHERE client_id = ? AND revoked_at IS NULL
+          AND family_id = (SELECT family_id FROM refresh_token
+                            WHERE token_hash = ? AND client_id = ?)"
+   (current-seconds) client-id token-hash client-id))
+
+(define (store-access-token-revoke! st token-hash client-id)
+  (query-exec-count
+   st "DELETE FROM access_token WHERE token_hash = ? AND client_id = ?"
+   token-hash client-id))
 
 ;; --- signing keys -----------------------------------------------------
 

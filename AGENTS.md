@@ -14,6 +14,7 @@
 6. **自助**：`/signup`（邮件码自助注册：地址先占位为无密码行，兑换码才落密码）、`/reset`（邮件码改密）与 `/account`（签名邮件链接看最近登录、所有设备退出登录）。都不需要登录，都拒绝已禁用账号；注册码不能改写已有密码。
 7. **登出**：`/logout` 作为 OIDC `end_session_endpoint`（discovery 公布）——要求本签发方签出、且受众是已注册客户端的 `id_token_hint`，撤销该账号 bearer 令牌后才跳转；`post_logout_redirect_uri` 必须属于同一客户端，否则不跳转。
 8. **长期会话**：`offline_access` 才发 `refresh_token`（30 天窗口、每次使用必轮换、只存哈希、按登录分组为 family）；已用过的值再出现按重放处理，整族撤销并写 `refresh-reuse` 审计；刷新只能收窄 scope，不能放大，且绑定原客户端；刷新响应不带 ID token；登出/改密/禁用账号连带撤销 refresh 族。
+9. **令牌治理**：`/introspect`（RFC 7662）只有 confidential client 能问、只答自己签发的令牌，未知/过期/他人令牌一律 `{"active":false}` 且不带任何附加字段，`exp` 是真实到期时刻；`/revoke`（RFC 7009）幂等、恒 200，撤销 refresh 连带整族。两者都用 Basic 客户端认证，discovery 公布 `introspection_endpoint` / `revocation_endpoint` 与对应 `*_auth_methods_supported`；令牌类响应带 `Cache-Control: no-store`。
 
 ## 后置（不阻塞 casdoor 替换）
 

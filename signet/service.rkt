@@ -9,7 +9,7 @@
 ;; box); the loader takes an injectable getenv for tests.
 
 (require racket/contract racket/string racket/list racket/random racket/file
-         racket/match
+         racket/match json
          net/base64 net/url (prefix-in codec: net/uri-codec)
          web-server/http
          (only-in web-server/http/bindings request-bindings)
@@ -58,6 +58,11 @@
   [handle-token (-> context? (listof (cons/c string? string?))
                     (or/c string? #f) response?)]
   [handle-userinfo (-> context? (or/c string? #f) response?)]
+  [handle-introspect (-> context? (listof (cons/c string? string?))
+                         (or/c string? #f) response?)]
+  [handle-revoke (-> context? (listof (cons/c string? string?))
+                     (or/c string? #f) response?)]
+  [method-not-allowed-response (-> string? response?)]
   [handle-discovery (-> context? response?)]
   [handle-jwks (-> context? response?)]
   [parse-basic-credentials
@@ -277,15 +282,25 @@
          (h:login-form-response "/authorize" request
                                 #:error (f:login-retry-reason result)))]))
 
-;; POST /token: the client credential comes from the Basic header
-;; when present, else the body's public client_id.
-(define (handle-token ctx params basic-header)
+;; The client credential arrives as HTTP Basic when present, else as the
+;; form's client_id (public clients have no secret). One helper so /token,
+;; /introspect and /revoke cannot disagree about it.
+(define (client-credentials params basic-header)
   (define basic (parse-basic-credentials basic-header))
   (define (ref key)
     (define hit (assoc key params string=?))
     (and hit (cdr hit)))
-  (define client-id (or (and basic (car basic)) (ref "client_id")))
-  (define client-secret (and basic (cdr basic)))
+  (values (or (and basic (car basic)) (ref "client_id"))
+          (or (and basic (cdr basic)) (ref "client_secret"))))
+
+(define (form-ref params key)
+  (define hit (assoc key params string=?))
+  (and hit (cdr hit)))
+
+;; POST /token
+(define (handle-token ctx params basic-header)
+  (define-values (client-id client-secret)
+    (client-credentials params basic-header))
   (define result
     (f:token-exchange! (context-store ctx) (context-ring ctx)
                        (config-issuer (context-config ctx))
@@ -304,6 +319,35 @@
        (f:oauth-failure-error result)
        (f:oauth-failure-description result)
        #:status (if (= 401 (f:oauth-failure-status result)) 401 400))))
+
+;; POST /introspect (RFC 7662) and POST /revoke (RFC 7009).
+(define (handle-introspect ctx params basic-header)
+  (define-values (client-id client-secret)
+    (client-credentials params basic-header))
+  (define result
+    (f:introspect (context-store ctx) (or client-id "") client-secret
+                  (or (form-ref params "token") "")))
+  (cond
+    [(f:oauth-failure? result)
+     (h:oauth-error-response
+      (f:oauth-failure-error result)
+      (f:oauth-failure-description result)
+      #:status (if (= 401 (f:oauth-failure-status result)) 401 400))]
+    [else (h:introspection-response result)]))
+
+(define (handle-revoke ctx params basic-header)
+  (define-values (client-id client-secret)
+    (client-credentials params basic-header))
+  (define result
+    (f:revoke! (context-store ctx) (or client-id "") client-secret
+               (or (form-ref params "token") "")))
+  (cond
+    [(f:oauth-failure? result)
+     (h:oauth-error-response
+      (f:oauth-failure-error result)
+      (f:oauth-failure-description result)
+      #:status (if (= 401 (f:oauth-failure-status result)) 401 400))]
+    [else (h:revocation-response)]))
 
 ;; GET /userinfo: Bearer only.
 (define (handle-userinfo ctx bearer-header)
@@ -648,6 +692,19 @@
    #"application/json; charset=utf-8" '()
    (list #"{\"error\":\"not_found\"}")))
 
+;; 405 with the single method the endpoint accepts, so a probing client
+;; learns the shape without guessing.
+(define (method-not-allowed-response name)
+  (response/full
+   405 #"Method Not Allowed" (current-seconds)
+   #"application/json; charset=utf-8"
+   (list (make-header #"Allow" #"POST"))
+   (list (string->bytes/utf-8
+          (jsexpr->string
+           (hasheq 'error "invalid_request"
+                   'error_description
+                   (format "the ~a endpoint requires POST" name)))))))
+
 ;; The whole facade as one request -> response function (serve/servlet
 ;; app shape; tests drive the handlers directly).
 (define (route ctx req)
@@ -697,6 +754,16 @@
                        (request-header-value req #"Authorization"))
          (h:oauth-error-response "invalid_request"
                                  "the token endpoint requires POST"))]
+    [(equal? segments '("introspect"))
+     (if (bytes=? (request-method req) #"POST")
+         (handle-introspect ctx (bindings->params (request-bindings req))
+                            (request-header-value req #"Authorization"))
+         (method-not-allowed-response "introspect"))]
+    [(equal? segments '("revoke"))
+     (if (bytes=? (request-method req) #"POST")
+         (handle-revoke ctx (bindings->params (request-bindings req))
+                        (request-header-value req #"Authorization"))
+         (method-not-allowed-response "revoke"))]
     [(equal? segments '("userinfo"))
      (handle-userinfo ctx (request-header-value req #"Authorization"))]
     [else (not-found-response)]))
