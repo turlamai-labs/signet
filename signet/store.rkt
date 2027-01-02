@@ -95,6 +95,10 @@
   [client-redirect-uris (-> client? (listof string?))]
   [client-secret-hash (-> client? (or/c string? #f))]
   [client-scope (-> client? string?)]
+  [store-client-set-secret!
+   (-> store? string? (or/c string? #f) exact-nonnegative-integer?)]
+  [store-client-set-scope! (-> store? string? string? exact-nonnegative-integer?)]
+  [store-client-delete! (-> store? string? void?)]
   [store-auth-code-add!
    (-> store? exact-nonnegative-integer? string? string? string?
        (or/c string? #f) string? string? exact-nonnegative-integer?
@@ -606,6 +610,34 @@
          (for/list ([b (in-bytes (jose:sha256 (string->bytes/utf-8 secret)))])
            (define h (number->string b 16))
            (if (= 1 (string-length h)) (string-append "0" h) h))))
+
+;; Rotation replaces the hash in one statement: a half-rotated client (two
+;; live secrets) would be a window an operator cannot see. Passing #f turns
+;; the client public, which is the same edit in the other direction.
+(define (store-client-set-secret! st client-id secret)
+  (query-exec-count
+   st "UPDATE client SET client_secret_hash = ? WHERE client_id = ?"
+   (or (and secret (client-secret->hash secret)) sql-null)
+   client-id))
+
+(define (store-client-set-scope! st client-id scope)
+  (query-exec-count st "UPDATE client SET scope = ? WHERE client_id = ?"
+                    scope client-id))
+
+;; Deleting a client takes everything it could still spend: its codes,
+;; its bearer tokens and its refresh families. Leaving those behind would
+;; mean a deregistered product keeps working until the tokens age out.
+(define (store-client-delete! st client-id)
+  (call/store
+   st
+   (lambda ()
+     (define db (store-db st))
+     (query-exec db "DELETE FROM auth_code WHERE client_id = ?" client-id)
+     (query-exec db "DELETE FROM access_token WHERE client_id = ?" client-id)
+     (query-exec db "UPDATE refresh_token SET revoked_at = ?
+                      WHERE client_id = ? AND revoked_at IS NULL"
+                 (current-seconds) client-id)
+     (query-exec db "DELETE FROM client WHERE client_id = ?" client-id))))
 
 (define (store-client-lookup st client-id)
   (define row
