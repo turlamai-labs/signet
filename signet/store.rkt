@@ -121,7 +121,29 @@
   [access-token? (-> any/c boolean?)]
   [access-token-account-id (-> access-token? exact-nonnegative-integer?)]
   [access-token-client-id (-> access-token? string?)]
-  [access-token-scope (-> access-token? string?)]))
+  [access-token-scope (-> access-token? string?)]
+  ;; Refresh tokens are stored by hash and grouped into a family: one
+  ;; family per login, one live member per family, rotation on use.
+  [store-refresh-token-add!
+   (-> store? string? string? exact-nonnegative-integer? string? string?
+       exact-nonnegative-integer? void?)]
+  [store-refresh-token-lookup
+   (-> store? string? exact-nonnegative-integer? (or/c refresh-token? #f))]
+  [store-refresh-token-consume!
+   (-> store? string? exact-nonnegative-integer? boolean?)]
+  [store-refresh-token-link! (-> store? string? string? void?)]
+  [store-refresh-token-revoke-family!
+   (-> store? string? exact-nonnegative-integer?)]
+  [store-refresh-token-live-count
+   (-> store? exact-nonnegative-integer? exact-nonnegative-integer?
+       exact-nonnegative-integer?)]
+  [refresh-token? (-> any/c boolean?)]
+  [refresh-token-account-id (-> refresh-token? exact-nonnegative-integer?)]
+  [refresh-token-client-id (-> refresh-token? string?)]
+  [refresh-token-scope (-> refresh-token? string?)]
+  [refresh-token-family-id (-> refresh-token? string?)]
+  [refresh-token-expires-at (-> refresh-token? exact-nonnegative-integer?)]
+  [refresh-token-revoked? (-> refresh-token? boolean?)]))
 
 ;; --- schema -----------------------------------------------------------
 
@@ -232,11 +254,39 @@
     "CREATE INDEX IF NOT EXISTS login_event_account ON login_event(account_id)"
     "CREATE INDEX IF NOT EXISTS admin_session_token ON admin_session(token_hash)"))
 
+;; Schema v5 carries long-lived sessions: refresh tokens with rotation and
+;; reuse detection. Only hashes rest here, the family id groups a login's
+;; rotations, and `replaced_by` lets an operator follow a chain after the
+;; fact. Expiry is per token; a chain stays alive only while it keeps
+;; rotating.
+(define schema-v5
+  '("INSERT OR IGNORE INTO schema_version (version) VALUES (5)"
+    "CREATE TABLE IF NOT EXISTS refresh_token (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       token_hash TEXT NOT NULL UNIQUE,
+       family_id TEXT NOT NULL,
+       account_id INTEGER NOT NULL REFERENCES account(id),
+       client_id TEXT NOT NULL,
+       scope TEXT NOT NULL,
+       expires_at INTEGER NOT NULL,
+       created_at INTEGER NOT NULL,
+       revoked_at INTEGER,
+       replaced_by TEXT)"
+    "CREATE INDEX IF NOT EXISTS refresh_token_hash ON refresh_token(token_hash)"
+    "CREATE INDEX IF NOT EXISTS refresh_token_family ON refresh_token(family_id)"
+    "CREATE INDEX IF NOT EXISTS refresh_token_account ON refresh_token(account_id)"))
+
 (struct store (db sema))
 (struct account (id email email-verified password-hash disabled admin))
 (struct client (id redirect-uris secret-hash))
 (struct auth-code (account-id redirect-uri scope nonce challenge method auth-time))
 (struct access-token (account-id client-id scope))
+;; One row per refresh token ever issued. `family_id` ties every rotation
+;; of one login together so a replayed ancestor can burn the descendants,
+;; and `revoked_at` marks both rotation and explicit revocation — the two
+;; are indistinguishable on purpose: a rotation ancestor that comes back
+;; is evidence of theft either way.
+(struct refresh-token (account-id client-id scope family-id expires-at revoked?))
 (struct audit-event (at kind account-id detail))
 (struct login-event (at user-agent client-id))
 (struct admin-session (account-id csrf expires-at))
@@ -277,9 +327,11 @@
     (query-exec db "ALTER TABLE account ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0"))
   (for ([stmt (in-list schema-v4)])
     (query-exec db stmt))
+  (for ([stmt (in-list schema-v5)])
+    (query-exec db stmt))
   (define version
     (query-value db "SELECT MAX(version) FROM schema_version"))
-  (unless (= version 4)
+  (unless (= version 5)
     (error 'open-store! "unsupported store schema version ~a" version))
   (store db (make-semaphore 1)))
 
@@ -405,6 +457,10 @@
    (lambda ()
      (apply query-exec (store-db st) sql params)
      (query-value (store-db st) "SELECT changes()"))))
+
+;; One scalar cell (counts, single-column lookups) under the same lock.
+(define (query-scalar st sql . params)
+  (call/store st (lambda () (apply query-value (store-db st) sql params))))
 
 ;; --- throttle ---------------------------------------------------------
 
@@ -581,6 +637,65 @@
                          (vector-ref row 1)
                          (vector-ref row 2))))
 
+;; --- refresh tokens ---------------------------------------------------
+
+;; The hash is the whole credential: the token itself exists only in the
+;; RP's storage and in the one response that carried it.
+(define (store-refresh-token-add! st token-hash family-id account-id
+                                  client-id scope expires-at)
+  (exec st "INSERT INTO refresh_token (token_hash, family_id, account_id,
+                                       client_id, scope, expires_at,
+                                       created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)"
+        token-hash family-id account-id client-id scope expires-at
+        (current-seconds)))
+
+;; Expired rows still answer: the caller needs to tell "unknown" from
+;; "this was issued once and its life ran out", and a revoked row must
+;; reach the reuse detector rather than look like a typo.
+(define (store-refresh-token-lookup st token-hash now)
+  (define row
+    (one st "SELECT account_id, client_id, scope, family_id, expires_at,
+                    revoked_at
+              FROM refresh_token WHERE token_hash = ?"
+         token-hash))
+  (and row
+       (refresh-token (vector-ref row 0)
+                      (vector-ref row 1)
+                      (vector-ref row 2)
+                      (vector-ref row 3)
+                      (vector-ref row 4)
+                      (not (sql-null? (vector-ref row 5))))))
+
+;; Compare-and-set on the revoked marker: exactly one caller can consume a
+;; live token, so two racing replays of the same value cannot both mint a
+;; successor. Returns #f when the row was already spent. `now` is ignored
+;; for the marker itself; expiry is decided by the caller after lookup.
+(define (store-refresh-token-consume! st token-hash now)
+  (= 1 (query-exec-count
+        st "UPDATE refresh_token SET revoked_at = ?
+             WHERE token_hash = ? AND revoked_at IS NULL"
+        now token-hash)))
+;; Records which successor replaced a rotated token, so an operator can
+;; follow the chain after an incident. Purely forensic.
+(define (store-refresh-token-link! st token-hash successor-hash)
+  (exec st "UPDATE refresh_token SET replaced_by = ? WHERE token_hash = ?"
+        successor-hash token-hash))
+
+(define (store-refresh-token-revoke-family! st family-id)
+  (query-exec-count
+   st "UPDATE refresh_token SET revoked_at = ?
+        WHERE family_id = ? AND revoked_at IS NULL"
+   (current-seconds) family-id))
+
+;; Live means "usable at `now`": unspent and inside its window. The caller
+;; supplies the clock so the suite can reason about expiry without sleeping.
+(define (store-refresh-token-live-count st account-id now)
+  (query-scalar
+   st "SELECT COUNT(*) FROM refresh_token
+        WHERE account_id = ? AND revoked_at IS NULL AND expires_at > ?"
+   account-id now))
+
 ;; --- signing keys -----------------------------------------------------
 
 ;; Newest first: the service builds the ring so the first key signs
@@ -642,10 +757,16 @@
 
 ;; "Sign out everywhere": every bearer token of the account stops working
 ;; now (already-issued ID tokens keep their 5-minute life, which is the
-;; accepted cost of stateless tokens). Returns how many were dropped.
+;; accepted cost of stateless tokens). Refresh tokens go with them —
+;; leaving them behind would let the next refresh walk straight back in.
+;; Returns how many credentials were dropped.
 (define (store-account-tokens-revoke! st account-id)
-  (query-exec-count
-   st "DELETE FROM access_token WHERE account_id = ?" account-id))
+  (+ (query-exec-count
+      st "DELETE FROM access_token WHERE account_id = ?" account-id)
+     (query-exec-count
+      st "UPDATE refresh_token SET revoked_at = ?
+           WHERE account_id = ? AND revoked_at IS NULL"
+      (current-seconds) account-id)))
 
 ;; --- admin console sessions -------------------------------------------
 

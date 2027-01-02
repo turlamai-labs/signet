@@ -297,7 +297,9 @@
        (f:token-success-access-token result)
        "Bearer"
        (f:token-success-expires-in result)
-       (f:token-success-id-token result))
+       (f:token-success-id-token result)
+       #:scope (f:token-success-scope result)
+       #:refresh-token (f:token-success-refresh-token result))
       (h:oauth-error-response
        (f:oauth-failure-error result)
        (f:oauth-failure-description result)

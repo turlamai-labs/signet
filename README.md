@@ -7,22 +7,22 @@ EdDSA-signed ID tokens) is what relying parties see. Consumers use
 [oidc-client](https://github.com/turlamai-labs/oidc-client); token
 signing and verification come from [jose](https://github.com/turlamai-labs/jose).
 
-Status: v0.2 — password hashing (PBKDF2-HMAC-SHA256, OWASP
+Status: v0.3 — password hashing (PBKDF2-HMAC-SHA256, OWASP
 parameters), SQLite store (accounts, single-use email codes, login
-throttling, audit, OIDC clients, authorization codes, access tokens),
-verification-code lifecycle with send throttling, an injectable
-Resend SMTP mailer, Ed25519 keyring with rotation, ID-token
-issuance, and the full code-flow surface: authorize-request
-validation (the RFC 6749 4.1.2.1 redirect-trust ladder), a signed
-login form (password or one-time code), PKCE S256 redemption
-(RFC 7636), client authentication (public + PKCE, or
-client_secret), userinfo bearer lookup, and the discovery/JWKS/
-error HTTP documents, plus the two surfaces past login: a
-self-service page (password reset by mailed code, the recent-login
-list behind a signed mail link, sign-out-everywhere) and a web
-admin console (password + mailbox code, server-side sessions).
-355 behavior checks; vectors for PBKDF2,
-RFC 7636 appendix B, and the jose/oidc-client interop loops.
+throttling, audit, OIDC clients, authorization codes, access tokens,
+refresh-token families), verification-code lifecycle with send
+throttling, an injectable Resend SMTP mailer, Ed25519 keyring with
+rotation, ID-token issuance, and the full code-flow surface:
+authorize-request validation (the RFC 6749 4.1.2.1 redirect-trust
+ladder), a signed login form (password or one-time code), PKCE S256
+redemption (RFC 7636), client authentication (public + PKCE, or
+client_secret), refresh-token rotation with reuse detection (RFC 6749
+section 6), userinfo bearer lookup, and the discovery/JWKS/error HTTP
+documents, plus the two surfaces past login: a self-service page
+(password reset by mailed code, the recent-login list behind a signed
+mail link, sign-out-everywhere) and a web admin console (password +
+mailbox code, server-side sessions). 443 behavior checks; vectors for
+PBKDF2, RFC 7636 appendix B, and the jose/oidc-client interop loops.
 
 Known cost: pure-Racket PBKDF2 at the 600k default runs ~13.5 s
 per verify (issue #1). Where libcrypto binds, the same KDF runs
@@ -73,6 +73,35 @@ Three pages exist for the account owner, none of which needs a login:
 Disabled accounts can do none of them, and a signup code never rewrites a
 password: an admin's decision is not undoable from these forms, and an
 existing password is not a reset shortcut.
+
+## Long-lived sessions
+
+An authorization code buys an hour. A product that should stay signed in
+asks for `offline_access` in its scope and gets a `refresh_token` with the
+code redemption:
+
+- Thirty-day window per token, rotation on every use: the presented token
+  dies with the request that spent it and the response carries its
+  successor, so a stolen token is worth one request at most.
+- Tokens are stored hashed, grouped into one family per login. A spent
+  value coming back is not a retry but a second party holding a copy, so the
+  whole family is revoked (`refresh-reuse` in the audit table) and the RP is
+  told `invalid_grant` — the user goes back through login.
+- A refresh request may narrow the grant, never widen it; asking for more
+  is `invalid_scope` and does not spend the token. The token stays bound to
+  the client it was issued to.
+- A refresh response carries no ID token: the RP already holds one, and a
+  second assertion without the original `nonce` would be unverifiable.
+- Sign-out-everywhere (`/account`, `/logout`, a successful password reset)
+  revokes the account's refresh families along with its bearer tokens;
+  expiry is a plain timeout and revokes nothing.
+- Access tokens already minted from a burnt family keep their hour: they are
+  not linked to a family, and the window is short enough that tracking the
+  link would buy little.
+
+Scopes are the three this issuer honours: `openid`, `email`,
+`offline_access`. Anything else is refused at the authorize endpoint
+instead of being stored and silently ignored.
 
 ## RP-initiated logout
 

@@ -103,9 +103,12 @@
    (-> store:store? tok:keyring? (listof (cons/c string? string?))
        (or/c logout-redirect? logout-failure?))]
   [token-success? (-> any/c boolean?)]
-  [token-success-id-token (-> token-success? string?)]
+  [token-success-id-token (-> token-success? (or/c string? #f))]
   [token-success-access-token (-> token-success? string?)]
   [token-success-expires-in (-> token-success? exact-positive-integer?)]
+  [token-success-scope (-> token-success? string?)]
+  [token-success-refresh-token (-> token-success? (or/c string? #f))]
+  [refresh-token-ttl-seconds exact-positive-integer?]
   [oauth-failure? (-> any/c boolean?)]
   [oauth-failure-status (-> oauth-failure? exact-nonnegative-integer?)]
   [oauth-failure-error (-> oauth-failure? string?)]
@@ -125,6 +128,10 @@
 ;; code exists for one browser redirect, not for people.
 (define authorization-code-ttl-seconds 300)
 (define access-token-ttl-seconds 3600)
+;; A refresh token is the long-lived half of a session: thirty days is one
+;; billing cycle of "stay signed in". Rotation resets the window per token,
+;; and a chain lives as long as something keeps using it.
+(define refresh-token-ttl-seconds (* 30 24 3600))
 
 (struct auth-request (client-id redirect-uri scope nonce state
                                 code-challenge method) #:transparent)
@@ -134,7 +141,8 @@
 ;; Reasons never distinguish unknown email from wrong password: no
 ;; account enumeration through the login form.
 (struct login-retry (reason) #:transparent)
-(struct token-success (id-token access-token expires-in) #:transparent)
+(struct token-success (id-token access-token expires-in scope refresh-token)
+  #:transparent)
 (struct oauth-failure (status error description) #:transparent)
 
 ;; --- helpers ----------------------------------------------------------
@@ -154,6 +162,26 @@
 
 (define (scope-has-openid? scope)
   (and (member "openid" (string-split scope " ") string=?) #t))
+
+;; The scopes this issuer actually honours. Anything else is refused at the
+;; authorize endpoint instead of being stored and silently ignored: a client
+;; that asks for `profile` must learn now that no profile claims exist, not
+;; discover it from a token that is missing them.
+(define supported-scopes '("openid" "email" "offline_access"))
+
+(define (scope-items scope)
+  (if (or (not (string? scope)) (string=? scope ""))
+      '()
+      (string-split scope " ")))
+
+(define (scope-supported? scope)
+  (andmap (lambda (item) (and (member item supported-scopes) #t))
+          (scope-items scope)))
+
+;; RFC 6749 section 6: a refresh request may narrow, never widen, the grant.
+(define (scope-subset? requested granted)
+  (andmap (lambda (item) (and (member item (scope-items granted)) #t))
+          (scope-items requested)))
 
 ;; --- authorize-request validation -------------------------------------
 
@@ -181,6 +209,9 @@
                        "only response_type=code is supported")]
     [(not (scope-has-openid? (or (param-ref params "scope") "")))
      (redirect-failure "invalid_scope" "scope must include openid")]
+    [(not (scope-supported? (param-ref params "scope")))
+     (redirect-failure "invalid_scope"
+                       "unsupported scope requested")]
     [else
      (define challenge (param-ref params "code_challenge"))
      (define method (param-ref params "code_challenge_method"))
@@ -457,15 +488,18 @@
 
 ;; --- token exchange ---------------------------------------------------
 
+;; Two grants share the door: authorization_code (RFC 6749 4.1.3) and
+;; refresh_token (section 6). Both bind the presented credential to the
+;; authenticated client before anything else is believed.
 (define (token-exchange! st ring issuer client-id client-secret params
                          #:now [now (current-seconds)])
   (define (failure status error description)
     (oauth-failure status error description))
+  (define grant (or (param-ref params "grant_type") ""))
   (cond
-    [(not (string=? (or (param-ref params "grant_type") "")
-                    "authorization_code"))
+    [(not (member grant '("authorization_code" "refresh_token")))
      (failure 400 "unsupported_grant_type"
-              "only grant_type=authorization_code is supported")]
+              "supported grant types: authorization_code, refresh_token")]
     [(not (non-empty-string? client-id))
      (failure 401 "invalid_client" "client authentication required")]
     [else
@@ -480,11 +514,85 @@
                                  (store:client-secret-hash client)))))
         (store:store-audit-add! st "token-bad-client-auth" #f client-id)
         (failure 401 "invalid_client" "client authentication failed")]
+       [(string=? grant "refresh_token")
+        (redeem-refresh-token st ring issuer client client-id params
+                              #:now now #:failure failure)]
        [else
         (redeem-code st ring issuer client params
                      #:confidential? (and (store:client-secret-hash client) #t)
                      #:now now
                      #:failure failure)])]))
+
+;; A refresh token rotates on every use: the old value dies with the
+;; request that spent it and the response carries its successor. A spent
+;; value coming back is not a retry, it is a second party holding a copy —
+;; so the whole family dies and the RP is told to send the user back
+;; through login.
+(define (redeem-refresh-token st ring issuer client client-id params
+                              #:now now
+                              #:failure failure)
+  (define presented (param-ref params "refresh_token"))
+  (define token-hash
+    (and (non-empty-string? presented) (codes:sha256-hex presented)))
+  (define row (and token-hash (store:store-refresh-token-lookup st token-hash now)))
+  (define (burn! reason)
+    (store:store-refresh-token-revoke-family!
+     st (store:refresh-token-family-id row))
+    (store:store-audit-add! st reason (store:refresh-token-account-id row)
+                            client-id)
+    (failure 400 "invalid_grant" "the refresh token was already used; the session is revoked"))
+  (cond
+    [(not token-hash)
+     (failure 400 "invalid_request" "refresh_token is required")]
+    [(not row)
+     (store:store-audit-add! st "refresh-unknown" #f client-id)
+     (failure 400 "invalid_grant" "unknown refresh token")]
+    [(not (string=? (store:refresh-token-client-id row) client-id))
+     (store:store-audit-add! st "refresh-wrong-client" #f client-id)
+     (failure 400 "invalid_grant" "the refresh token was issued to another client")]
+    [(store:refresh-token-revoked? row) (burn! "refresh-reuse")]
+    [(<= (store:refresh-token-expires-at row) now)
+     (store:store-audit-add! st "refresh-expired" #f client-id)
+     (failure 400 "invalid_grant" "the refresh token expired")]
+    [else
+     (define requested (param-ref params "scope"))
+     (cond
+       [(and (non-empty-string? requested)
+             (not (scope-subset? requested (store:refresh-token-scope row))))
+        (store:store-audit-add! st "refresh-scope-widen" #f client-id)
+        (failure 400 "invalid_scope"
+                 "the requested scope exceeds the original grant")]
+       [else
+        (define account-id (store:refresh-token-account-id row))
+        (define account (store:store-account-by-id st account-id))
+        (cond
+          [(not account)
+           (store:store-refresh-token-revoke-family!
+            st (store:refresh-token-family-id row))
+           (failure 400 "invalid_grant" "the account no longer exists")]
+          [(store:account-disabled? account)
+           (store:store-refresh-token-revoke-family!
+            st (store:refresh-token-family-id row))
+           (store:store-audit-add! st "refresh-disabled-account" account-id
+                                   client-id)
+           (failure 400 "invalid_grant" "the account is disabled")]
+          ;; Lost the race against a concurrent refresh: the loser is
+          ;; indistinguishable from a replay and is treated as one.
+          [(not (store:store-refresh-token-consume! st token-hash now))
+           (burn! "refresh-reuse")]
+          [else
+           (define scope (or (and (non-empty-string? requested) requested)
+                             (store:refresh-token-scope row)))
+           (define successor
+             (issue-refresh-token st client-id account-id scope
+                                  (store:refresh-token-family-id row) now))
+           (store:store-refresh-token-link! st token-hash
+                                            (codes:sha256-hex successor))
+           (define access-token
+             (issue-access-token st account-id client-id scope now))
+           (store:store-audit-add! st "refresh-rotated" account-id client-id)
+           (token-success #f access-token access-token-ttl-seconds scope
+                          successor)])])]))
 
 ;; Redeem, then bind every check to the stored row: client, redirect,
 ;; and (for public clients) PKCE. A code that fails any check is
@@ -540,17 +648,32 @@
                       (jose:sha256 (string->bytes/utf-8 verifier)))
                      challenge))))
 
-(define (issue-tokens st ring issuer client-id row now)
-  (define account
-    (store:store-account-by-id st (store:auth-code-account-id row)))
+(define (issue-access-token st account-id client-id scope now)
   (define access-token
     (jose:base64url-encode (crypto-random-bytes 32)))
   (store:store-access-token-add!
-   st (codes:sha256-hex access-token)
-   (store:auth-code-account-id row)
-   client-id
-   (store:auth-code-scope row)
+   st (codes:sha256-hex access-token) account-id client-id scope
    (+ now access-token-ttl-seconds))
+  access-token)
+
+;; Returns the raw refresh token; only its hash reaches the store. The
+;; family id is carried in, so a rotation stays inside one chain.
+(define (issue-refresh-token st client-id account-id scope family-id now)
+  (define refresh-token
+    (jose:base64url-encode (crypto-random-bytes 32)))
+  (store:store-refresh-token-add!
+   st (codes:sha256-hex refresh-token) family-id account-id client-id scope
+   (+ now refresh-token-ttl-seconds))
+  refresh-token)
+
+(define (new-family-id)
+  (jose:base64url-encode (crypto-random-bytes 16)))
+
+(define (issue-tokens st ring issuer client-id row now)
+  (define account-id (store:auth-code-account-id row))
+  (define account (store:store-account-by-id st account-id))
+  (define scope (store:auth-code-scope row))
+  (define access-token (issue-access-token st account-id client-id scope now))
   (define extra
     (hasheq 'azp client-id
             'auth_time (store:auth-code-auth-time row)
@@ -560,13 +683,21 @@
   (define id-token
     (tok:issue-id-token
      ring issuer
-     (number->string (store:auth-code-account-id row))
+     (number->string account-id)
      client-id
      #:extra-claims (if nonce (hash-set extra 'nonce nonce) extra)
      #:now now))
-  (store:store-audit-add! st "token-issued"
-                          (store:auth-code-account-id row) client-id)
-  (token-success id-token access-token access-token-ttl-seconds))
+  ;; A long-lived session has to be asked for: `offline_access` is the
+  ;; OIDC signal that the RP intends to keep working while nobody is
+  ;; looking, and the account page's "sign out everywhere" finds these
+  ;; through the account id either way.
+  (define refresh-token
+    (and (member "offline_access" (scope-items scope))
+         (issue-refresh-token st client-id account-id scope
+                              (new-family-id) now)))
+  (store:store-audit-add! st "token-issued" account-id client-id)
+  (token-success id-token access-token access-token-ttl-seconds scope
+                 refresh-token))
 
 ;; --- userinfo ---------------------------------------------------------
 

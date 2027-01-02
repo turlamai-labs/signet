@@ -28,9 +28,11 @@
    (->* (string? string?) (#:error (or/c symbol? #f)) string?)]
   [authorize-error-page (-> string? string? response?)]
   [token-success-response
-   (-> string? string? exact-positive-integer? string? response?)]
+   (->* (string? string? exact-positive-integer? (or/c string? #f))
+        (#:scope string? #:refresh-token (or/c string? #f)) response?)]
   [token-success-document
-   (-> string? string? exact-positive-integer? string? hash?)]
+   (->* (string? string? exact-positive-integer? (or/c string? #f))
+        (#:scope string? #:refresh-token (or/c string? #f)) hash?)]
   [userinfo-response (-> hash? response?)]
   [bearer-unauthorized-response (-> string? response?)]
   [oauth-error-document
@@ -82,10 +84,10 @@
    'response_types_supported '("code")
    'subject_types_supported '("public")
    'id_token_signing_alg_values_supported '("EdDSA")
-   'scopes_supported '("openid")
+   'scopes_supported '("openid" "email" "offline_access")
    'token_endpoint_auth_methods_supported '("client_secret_basic"
                                             "none")
-   'grant_types_supported '("authorization_code")
+   'grant_types_supported '("authorization_code" "refresh_token")
    'claims_supported '("sub" "iss" "aud" "exp" "iat" "auth_time"
                        "nonce" "azp" "email" "email_verified")
    'code_challenge_methods_supported '("S256")))
@@ -318,17 +320,28 @@
    '()))
 
 ;; OIDC Core section 3.1.3.3: the token response carries the ID token
-;; alongside the OAuth 2.0 fields.
-(define (token-success-document access-token token-type expires-in id-token)
-  (hasheq 'access_token access-token
-          'token_type token-type
-          'expires_in expires-in
-          'id_token id-token
-          'scope "openid"))
+;; alongside the OAuth 2.0 fields. A refresh response has no ID token, and
+;; `scope` echoes what was actually granted rather than what was asked for.
+(define (token-success-document access-token token-type expires-in id-token
+                                 #:scope [scope "openid"]
+                                 #:refresh-token [refresh-token #f])
+  (define base
+    (hasheq 'access_token access-token
+            'token_type token-type
+            'expires_in expires-in
+            'scope scope))
+  (cond
+    [refresh-token (hash-set (if id-token (hash-set base 'id_token id-token) base)
+                             'refresh_token refresh-token)]
+    [id-token (hash-set base 'id_token id-token)]
+    [else base]))
 
-(define (token-success-response access-token token-type expires-in id-token)
+(define (token-success-response access-token token-type expires-in id-token
+                                #:scope [scope "openid"]
+                                #:refresh-token [refresh-token #f])
   (json-response
-   (token-success-document access-token token-type expires-in id-token)))
+   (token-success-document access-token token-type expires-in id-token
+                           #:scope scope #:refresh-token refresh-token)))
 
 (define (userinfo-response claims)
   (json-response claims))
