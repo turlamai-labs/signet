@@ -69,3 +69,37 @@ jobs:
         # Documentation is platform independent; retain Racket 9.0 + 9.3 checks.
         if: runner.os == 'Linux'
         run: raco setup --doc-index --check-pkg-deps --pkgs signet
+
+  # macOS never gates a pull request: the family's products run on it, so it
+  # has to be tested, but a macOS runner per PR is minutes nobody needs to
+  # spend and the queue is what kept cancelling these runs. Once a night is
+  # enough to catch "works on Linux, not on darwin".
+  macos-nightly:
+    name: Racket 9.3 on macOS
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: Bogdanp/setup-racket@2466913449df77df2bad149d1f2fc4e1ea4795dd # v1.15
+        with:
+          version: "9.3"
+          architecture: arm64
+          distribution: full
+          variant: CS
+      - name: Install dependencies
+        shell: bash
+        run: |
+          raco pkg install --auto --no-docs https://github.com/turlamai-labs/jose.git
+          raco pkg install --auto --no-docs https://github.com/turlamai-labs/oidc-client.git
+      - name: Install package
+        shell: bash
+        run: |
+          for scope in installation user; do
+            raco pkg uninstall --force --batch --no-setup --scope "$scope" signet 2>/dev/null || true
+          done
+          raco pkg install --auto --no-docs --name signet --link
+      - name: Test
+        run: raco test -p signet
+      - name: Run committed quickstart
+        run: racket examples/signet-quickstart.rkt

@@ -1,14 +1,18 @@
 # Branch hygiene for signet only. Uses GitHub's per-repository token;
 # cannot delete branches in a different repository. Deliberately conservative.
+#
+# It runs after a merge lands on main and once a night, not on the closed-PR
+# event: a pull_request_target run started after the head branch was deleted
+# dies in startup_failure before it can look at anything, and the work it does
+# is idempotent anyway. Merges here remove their own branch, so this is the
+# net for whatever a merge fails to clean up.
 name: Prune safely merged topic branches
 
 on:
   push:
     branches: [main]
-    paths:
-      - .github/workflows/prune-merged-branches.yml
-  pull_request_target:
-    types: [closed]
+  schedule:
+    - cron: "43 19 * * *"
   workflow_dispatch:
 
 permissions:
@@ -17,7 +21,6 @@ permissions:
 
 jobs:
   merged-only:
-    if: github.event_name != 'pull_request_target' || github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     steps:
       - name: Delete only unchanged local heads of already merged PRs
