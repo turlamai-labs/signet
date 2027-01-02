@@ -15,10 +15,11 @@
 7. **登出**：`/logout` 作为 OIDC `end_session_endpoint`（discovery 公布）——要求本签发方签出、且受众是已注册客户端的 `id_token_hint`，撤销该账号 bearer 令牌后才跳转；`post_logout_redirect_uri` 必须属于同一客户端，否则不跳转。
 8. **长期会话**：`offline_access` 才发 `refresh_token`（30 天窗口、每次使用必轮换、只存哈希、按登录分组为 family）；已用过的值再出现按重放处理，整族撤销并写 `refresh-reuse` 审计；刷新只能收窄 scope，不能放大，且绑定原客户端；刷新响应不带 ID token；登出/改密/禁用账号连带撤销 refresh 族。
 9. **令牌治理**：`/introspect`（RFC 7662）只有 confidential client 能问、只答自己签发的令牌，未知/过期/他人令牌一律 `{"active":false}` 且不带任何附加字段，`exp` 是真实到期时刻；`/revoke`（RFC 7009）幂等、恒 200，撤销 refresh 连带整族。两者都用 Basic 客户端认证，discovery 公布 `introspection_endpoint` / `revocation_endpoint` 与对应 `*_auth_methods_supported`；令牌类响应带 `Cache-Control: no-store`。
+10. **机器调用者**：`client_credentials`（RFC 6749 §4.4）只对 confidential client 开放，scope 受客户端注册的 allowlist 约束（`signetctl add-client --scope=`），越界返回 `invalid_scope` 且不签发；不发 refresh token、不发 ID token；`introspect` 的 `sub` 为该 client_id（RFC 9068 §2.2），`userinfo` 对这类令牌不返回任何用户声明。schema v6：`access_token.account_id` 可空，`client.scope` 存 allowlist，旧库开库时重建表并保留原行。
 
 ## 后置（不阻塞 casdoor 替换）
 
-- device flow、client credentials（signet 自举 CLI 需要）
+- device flow
 - passkey/WebAuthn（二期）
 - PAT/设备 Key 全生命周期（家族模型核心，MVP 后紧随）
 - 短信、微信（资质门控，jose#1 三期条款）

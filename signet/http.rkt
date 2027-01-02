@@ -93,7 +93,8 @@
                                             "none")
    'introspection_endpoint_auth_methods_supported '("client_secret_basic")
    'revocation_endpoint_auth_methods_supported '("client_secret_basic")
-   'grant_types_supported '("authorization_code" "refresh_token")
+   'grant_types_supported '("authorization_code" "refresh_token"
+                            "client_credentials")
    'claims_supported '("sub" "iss" "aud" "exp" "iat" "auth_time"
                        "nonce" "azp" "email" "email_verified")
    'code_challenge_methods_supported '("S256")))
