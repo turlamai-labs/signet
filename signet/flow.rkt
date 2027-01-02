@@ -55,12 +55,53 @@
   [login!
    (->* (store:store? tok:keyring? string? (or/c string? #f)
                       (or/c string? #f) auth-request?)
-        (#:now exact-nonnegative-integer?)
+        (#:now exact-nonnegative-integer? #:user-agent (or/c string? #f))
         (or/c code-redirect? login-retry?))]
   [request-login-code!
    (->* (store:store? mail:mail-sender? string?)
         (#:now exact-nonnegative-integer? #:send mail:mail-send/c)
         'ok)]
+  [request-reset-code!
+   (->* (store:store? mail:mail-sender? string?)
+        (#:now exact-nonnegative-integer? #:send mail:mail-send/c)
+        'ok)]
+  [reset-password!
+   (->* (store:store? string? string? string?)
+        (#:now exact-nonnegative-integer?)
+        (or/c 'ok 'unknown 'disabled 'bad-code 'weak-password))]
+  [revoke-account-sessions!
+   (->* (store:store? exact-nonnegative-integer?) (#:reason string?)
+        exact-nonnegative-integer?)]
+  [account-link-ttl-seconds exact-positive-integer?]
+  [sign-account-link
+   (->* (tok:keyring? exact-nonnegative-integer?)
+        (#:now exact-nonnegative-integer?)
+        string?)]
+  [verify-account-link
+   (->* (tok:keyring? string?)
+        (#:now exact-nonnegative-integer?)
+        (or/c exact-nonnegative-integer? #f))]
+  [request-account-link!
+   (->* (store:store? tok:keyring? mail:mail-sender? string? string?)
+        (#:now exact-nonnegative-integer? #:send mail:mail-send/c)
+        'ok)]
+  [request-signup-code!
+   (->* (store:store? mail:mail-sender? string?)
+        (#:now exact-nonnegative-integer? #:send mail:mail-send/c)
+        'ok)]
+  [register!
+   (->* (store:store? string? string? string?)
+        (#:now exact-nonnegative-integer?)
+        (or/c 'ok 'unknown 'disabled 'exists 'bad-code 'weak-password))]
+  [logout-redirect? (-> any/c boolean?)]
+  [logout-redirect-uri (-> logout-redirect? (or/c string? #f))]
+  [logout-redirect-state (-> logout-redirect? (or/c string? #f))]
+  [logout-failure? (-> any/c boolean?)]
+  [logout-failure-error (-> logout-failure? string?)]
+  [logout-failure-description (-> logout-failure? string?)]
+  [end-session!
+   (-> store:store? tok:keyring? (listof (cons/c string? string?))
+       (or/c logout-redirect? logout-failure?))]
   [token-success? (-> any/c boolean?)]
   [token-success-id-token (-> token-success? string?)]
   [token-success-access-token (-> token-success? string?)]
@@ -211,7 +252,9 @@
 (define login-attempt-limit 5)
 (define login-window-seconds 900)
 
-(define (login! st ring email password otp ar #:now [now (current-seconds)])
+(define (login! st ring email password otp ar
+                #:now [now (current-seconds)]
+                #:user-agent [user-agent #f])
   (define key (format "login:~a" (string-downcase (string-trim (or email "")))))
   (define attempts (store:store-throttle-hit! st key login-window-seconds
                                               login-attempt-limit))
@@ -230,7 +273,7 @@
         (if (and (store:account-password-hash account)
                  (pw:verify-password password
                                      (store:account-password-hash account)))
-            (succeed-login st ring account ar now key)
+            (succeed-login st ring account ar now key user-agent)
             (fail-login st account key))]
        [(non-empty-string? otp)
         (if (codes:check-code! st (store:account-id account) "login" otp
@@ -239,7 +282,7 @@
               ;; A live code from the mailbox is proof of possession.
               (store:store-account-set-email-verified!
                st (store:account-id account))
-              (succeed-login st ring account ar now key))
+              (succeed-login st ring account ar now key user-agent))
             (fail-login st account key))]
        [else (login-retry 'no-credentials)])]))
 
@@ -248,10 +291,12 @@
                           (and account (store:account-id account)) key)
   (login-retry 'bad-credentials))
 
-(define (succeed-login st ring account ar now key)
+(define (succeed-login st ring account ar now key user-agent)
   (store:store-throttle-reset! st key)
   (store:store-audit-add! st "login-ok" (store:account-id account)
                           (auth-request-client-id ar))
+  (store:store-login-event-add! st (store:account-id account)
+                                user-agent (auth-request-client-id ar))
   (issue-authorization-code! st (store:account-id account) ar
                              #:auth-time now
                              #:now now))
@@ -298,6 +343,116 @@
       ;; happened inside send-code-email's seam above.
       (void))
      #:now now))
+  'ok)
+
+;; --- password reset (self-service) ------------------------------------
+
+;; Same non-enumerating shape as the login code: 'ok for every address.
+;; The mail carries the code, so possession of the mailbox is the only
+;; thing that can move a reset forward.
+(define (request-reset-code! st sender email
+                             #:now [now (current-seconds)]
+                             #:send [send mail:default-send])
+  (define account (store:store-account-by-email st (or email "")))
+  (when (and account (not (store:account-disabled? account)))
+    (codes:issue-code!
+     st (store:account-id account) "reset"
+     (lambda (code)
+       (mail:send-code-email
+        sender (store:account-email account)
+        "重置密码验证码"
+        (string-append
+         "您的密码重置验证码是 " code "，5 分钟内有效。\n\n"
+         "如非本人操作，请忽略本邮件：没有验证码，密码不会被修改。")
+        #:send send)
+       (void))
+     #:now now))
+  'ok)
+
+;; A live "reset" code is mailbox proof, and the new hash goes through the
+;; same policy as every other path. Disabled accounts cannot reset — an
+;; admin's decision must not be undoable from the reset form.
+(define (reset-password! st email code new-password
+                         #:now [now (current-seconds)])
+  (define account (store:store-account-by-email st (or email "")))
+  (cond
+    [(not account) 'unknown]
+    [(store:account-disabled? account) 'disabled]
+    [(not (pw:password-acceptable? (or new-password ""))) 'weak-password]
+    [(not (non-empty-string? (or code ""))) 'bad-code]
+    [(not (codes:check-code! st (store:account-id account) "reset" code
+                             #:now now))
+     'bad-code]
+    [else
+     (store:store-account-set-password-hash!
+      st (store:account-id account)
+      (pw:password-hash-encode (pw:hash-password new-password)))
+     (store:store-account-set-email-verified! st (store:account-id account))
+     ;; The old password's sessions die with it.
+     (revoke-account-sessions! st (store:account-id account)
+                               #:reason "password-reset")
+     'ok]))
+
+;; "Sign out everywhere": drop every bearer token of the account now.
+;; Already-issued ID tokens keep their five-minute life, which is the
+;; accepted cost of stateless tokens.
+(define (revoke-account-sessions! st account-id #:reason [reason "self-service"])
+  (define dropped (store:store-account-tokens-revoke! st account-id))
+  (store:store-audit-add! st "sessions-revoked" account-id reason)
+  dropped)
+
+;; --- signed links to the account page --------------------------------
+
+;; The account page has no login of its own: a mailed link carrying a
+;; short-lived EdDSA assertion is the whole credential. Fifteen minutes is
+;; one mail round-trip, not a session.
+(define account-link-ttl-seconds 900)
+
+(define (sign-account-link ring account-id #:now [now (current-seconds)])
+  (define key (tok:keyring-signing-key ring))
+  (jose:jws-sign
+   (string->bytes/utf-8
+    (jsexpr->string (hasheq 'kind "account"
+                            'sub account-id
+                            'exp (+ now account-link-ttl-seconds))))
+   (hasheq 'kid (tok:signet-key-kid key) 'typ "account-link")
+   (tok:signet-key-private key)
+   #:alg 'EdDSA))
+
+(define (verify-account-link ring s #:now [now (current-seconds)])
+  (define payload (and (non-empty-string? s) (tok:keyring-verify ring s)))
+  (define claims
+    (and payload
+         (with-handlers ([exn:fail? (lambda (e) #f)])
+           (define v (string->jsexpr (bytes->string/utf-8 payload)))
+           (and (hash? v) v))))
+  (define sub (and claims (hash-ref claims 'sub #f)))
+  (define exp (and claims (hash-ref claims 'exp #f)))
+  (and (equal? (and claims (hash-ref claims 'kind #f)) "account")
+       (exact-nonnegative-integer? sub)
+       (exact-nonnegative-integer? exp)
+       (> exp now)
+       sub))
+
+;; Mailed to the account's own address; unknown addresses get the same
+;; 'ok and no mail.
+(define (request-account-link! st ring sender issuer email
+                               #:now [now (current-seconds)]
+                               #:send [send mail:default-send])
+  (define account (store:store-account-by-email st (or email "")))
+  (when (and account (not (store:account-disabled? account)))
+    (define link
+      (string-append issuer "/account?t="
+                     (sign-account-link ring (store:account-id account)
+                                        #:now now)))
+    (mail:send-code-email
+     sender (store:account-email account)
+     "账户登录设备与密码"
+     (string-append
+      "打开下面的链接可以查看最近的登录设备，并把所有设备退出登录：\n\n"
+      link "\n\n链接 15 分钟内有效。密码修改请在登录页使用「忘记密码」。\n\n"
+      "如非本人操作，请忽略本邮件。")
+     #:send send))
   'ok)
 
 ;; --- token exchange ---------------------------------------------------
@@ -428,3 +583,132 @@
        (hasheq 'sub (number->string (store:account-id account))
                'email (store:account-email account)
                'email_verified (store:account-email-verified? account))))
+
+;; --- registration (self-service) --------------------------------------
+
+;; A "signup" code needs an account row to hang on, so the address is
+;; claimed (passwordless, unverified) when the code is minted. Such a row is
+;; inert: it cannot log in, cannot hold an OAuth grant, and the code path
+;; below is the only way a password ever reaches it.
+(define (request-signup-code! st sender email
+                              #:now [now (current-seconds)]
+                              #:send [send mail:default-send])
+  (define address (string-downcase (string-trim (or email ""))))
+  (define account (and (non-empty-string? address)
+                       (store:store-account-by-email st address)))
+  (cond
+    [(and account (store:account-password-hash account))
+     ;; Already registered. The address owner hears about it; the form does
+     ;; not, so this path stays indistinguishable from a first signup.
+     (mail:send-code-email
+      sender address
+      "账号已存在"
+      (string-append
+       "这个邮箱已经注册过了，不需要再注册。\n\n"
+       "如果忘记了密码，请在登录页使用「重置密码」。\n"
+       "如非本人操作，请忽略本邮件。")
+      #:send send)
+     'ok]
+    [else
+     (define account-id
+       (or (and account (store:account-id account))
+           (store:store-account-add! st address #f)))
+     (codes:issue-code!
+      st account-id "signup"
+      (lambda (code)
+        (mail:send-code-email
+         sender address
+         "注册验证码"
+         (string-append
+          "您的注册验证码是 " code "，5 分钟内有效。\n\n"
+          "如非本人操作，请忽略本邮件：没有验证码，账号不会被启用。")
+         #:send send)
+        (void))
+      #:now now)
+     'ok]))
+
+;; A live "signup" code is mailbox proof that the address is the
+;; registrant's, and the password goes through the same policy as reset.
+;; An account that already holds a password is never overwritable here —
+;; possession of a signup code must not become a password-reset shortcut.
+(define (register! st email code password #:now [now (current-seconds)])
+  (define account (store:store-account-by-email st (or email "")))
+  (cond
+    [(not account) 'unknown]
+    [(store:account-disabled? account) 'disabled]
+    [(store:account-password-hash account) 'exists]
+    [(not (pw:password-acceptable? (or password ""))) 'weak-password]
+    [(not (non-empty-string? (or code ""))) 'bad-code]
+    [(not (codes:check-code! st (store:account-id account) "signup" code
+                             #:now now))
+     'bad-code]
+    [else
+     (store:store-account-set-password-hash!
+      st (store:account-id account)
+      (pw:password-hash-encode (pw:hash-password password)))
+     (store:store-account-set-email-verified! st (store:account-id account))
+     (store:store-audit-add! st "signup-ok" (store:account-id account) #f)
+     'ok]))
+
+;; --- RP-initiated logout (OIDC end-session) ---------------------------
+
+(struct logout-redirect (uri state) #:transparent)
+(struct logout-failure (error description) #:transparent)
+
+;; Stateless issuer: there is no server-side session to destroy, so the
+;; end-session endpoint exists to (1) let the client revoke the bearer
+;; tokens it still holds, and (2) hand the browser back to the client
+;; safely. "Safely" is the whole job here: the redirect target is taken from
+;; the client record, never from the query string alone, and the token hint
+;; must be one this issuer signed and addressed to that same client.
+(define (end-session! st ring params)
+  (define (ref key)
+    (define v (assoc key params))
+    (and v (non-empty-string? (cdr v)) (cdr v)))
+  (define hint (ref "id_token_hint"))
+  (define target (ref "post_logout_redirect_uri"))
+  (define state (ref "state"))
+  (define claims
+    (and hint
+         (let ([payload (tok:keyring-verify ring hint)])
+           (and payload
+                (with-handlers ([exn:fail? (lambda (_e) #f)])
+                  (define v
+                    (string->jsexpr (bytes->string/utf-8 payload)))
+                  (and (hash? v) v))))))
+  (cond
+    [(not claims)
+     (logout-failure
+      "invalid_request"
+      "id_token_hint is required and must be an ID token this issuer signed")]
+    [else
+     (define aud (hash-ref claims 'aud #f))
+     (define client (and (string? aud) (store:store-client-lookup st aud)))
+     (cond
+       [(not client)
+        (logout-failure "invalid_request"
+                        "the ID token audience is not a registered client")]
+       [(not target)
+        ;; No place to send the browser: the service renders a local
+        ;; "signed out" page instead of redirecting.
+        (logout-redirect #f state)]
+       [(member target (store:client-redirect-uris client))
+        (revoke-by-hint! st claims client)
+        (logout-redirect target state)]
+       [else
+        (logout-failure
+         "invalid_request"
+         "post_logout_redirect_uri is not registered for this client")])]))
+
+;; The subject of the hint is the account whose tokens stop working now.
+;; Expired hints are still honoured: a user may log out long after the
+;; five-minute ID token life, and revoking is always safe.
+(define (revoke-by-hint! st claims client)
+  (define sub (hash-ref claims 'sub #f))
+  (define id (and (string? sub) (string->number sub)))
+  (define account (and id (store:store-account-by-id st id)))
+  (when account
+    (store:store-account-tokens-revoke! st id)
+    (store:store-audit-add! st "logout" id (store:client-id client)))
+  (void))
+
