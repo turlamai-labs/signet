@@ -158,7 +158,33 @@
   [refresh-token-scope (-> refresh-token? string?)]
   [refresh-token-family-id (-> refresh-token? string?)]
   [refresh-token-expires-at (-> refresh-token? exact-nonnegative-integer?)]
-  [refresh-token-revoked? (-> refresh-token? boolean?)]))
+  [refresh-token-revoked? (-> refresh-token? boolean?)]
+  [device-code? (-> any/c boolean?)]
+  [device-code-hash (-> device-code? string?)]
+  [device-code-client-id (-> device-code? string?)]
+  [device-code-scope (-> device-code? string?)]
+  [device-code-account-id (-> device-code? (or/c exact-nonnegative-integer? #f))]
+  [device-code-status (-> device-code? symbol?)]
+  [device-code-interval (-> device-code? exact-nonnegative-integer?)]
+  [device-code-last-poll-at (-> device-code? (or/c exact-nonnegative-integer? #f))]
+  [device-code-expires-at (-> device-code? exact-nonnegative-integer?)]
+  [store-device-code-add!
+   (-> store? string? string? string? string? exact-nonnegative-integer?
+       exact-nonnegative-integer? exact-nonnegative-integer? void?)]
+  [store-device-code-by-user-code
+   (-> store? string? (or/c device-code? #f))]
+  [store-device-code-lookup (-> store? string? (or/c device-code? #f))]
+  [store-device-code-approve! (-> store? string? exact-nonnegative-integer?
+                                   exact-nonnegative-integer?
+                                   exact-nonnegative-integer?)]
+  [store-device-code-deny! (-> store? string? exact-nonnegative-integer?
+                               exact-nonnegative-integer?)]
+  [store-device-code-touch! (-> store? string? exact-nonnegative-integer? void?)]
+  [store-device-code-slow-down! (-> store? string? exact-nonnegative-integer?
+                                    exact-nonnegative-integer?
+                                    exact-nonnegative-integer?)]
+  [store-device-code-consume! (-> store? string? exact-nonnegative-integer?
+                                   (or/c device-code? #f))]))
 
 ;; --- schema -----------------------------------------------------------
 
@@ -308,6 +334,27 @@
        created_at INTEGER NOT NULL)"
     "CREATE INDEX IF NOT EXISTS access_token_hash_v6 ON access_token_v6(token_hash)"))
 
+;; Device authorization grants (RFC 8628). The device_code is a bearer
+;; credential the polling device holds, so only its hash rests; the
+;; user_code is short enough to be typed, so only its hash rests too and a
+;; database copy cannot be turned into an approval page. `last_poll_at`
+;; exists for one reason: telling an impatient client `slow_down` instead
+;; of letting it hammer the token endpoint.
+(define schema-v7
+  '("INSERT OR IGNORE INTO schema_version (version) VALUES (7)"
+    "CREATE TABLE IF NOT EXISTS device_code (
+       device_code_hash TEXT PRIMARY KEY,
+       user_code_hash TEXT NOT NULL UNIQUE,
+       client_id TEXT NOT NULL,
+       scope TEXT NOT NULL,
+       account_id INTEGER,
+       status TEXT NOT NULL,
+       interval_seconds INTEGER NOT NULL,
+       last_poll_at INTEGER,
+       expires_at INTEGER NOT NULL,
+       created_at INTEGER NOT NULL)"
+    "CREATE INDEX IF NOT EXISTS device_code_expires ON device_code(expires_at)"))
+
 (struct store (db sema))
 (struct account (id email email-verified password-hash disabled admin))
 ;; `scope` is the allowlist this client may ask for: a user-facing client
@@ -325,6 +372,11 @@
 (struct audit-event (at kind account-id detail))
 (struct login-event (at user-agent client-id))
 (struct admin-session (account-id csrf expires-at))
+;; One pending device authorization. `status` walks pending -> approved or
+;; denied, and approved -> consumed exactly once, so the polling client can
+;; only be handed tokens a single time.
+(struct device-code (hash client-id scope account-id status interval
+                     last-poll-at expires-at))
 
 ;; Predicates over the stored booleans (the struct accessors carry
 ;; the raw 0/1-converted booleans; these name the intent).
@@ -393,9 +445,11 @@
   ;; open: at v6 it is dropped empty, after a rebuild it has been renamed.
   (query-exec db "DROP INDEX IF EXISTS access_token_hash_v6")
   (query-exec db "DROP TABLE IF EXISTS access_token_v6")
+  (for ([stmt (in-list schema-v7)])
+    (query-exec db stmt))
   (define version
     (query-value db "SELECT MAX(version) FROM schema_version"))
-  (unless (= version 6)
+  (unless (= version 7)
     (error 'open-store! "unsupported store schema version ~a" version))
   (store db (make-semaphore 1)))
 
@@ -907,3 +961,90 @@
 
 (define (store-admin-session-delete! st token-hash)
   (exec st "DELETE FROM admin_session WHERE token_hash = ?" token-hash))
+
+;; --- device grants ----------------------------------------------------
+;; RFC 8628. Two credentials guard one authorization: the device_code the
+;; polling device keeps, and the user_code a person types on another
+;; screen. Both rest as hashes, so a copy of the database yields neither an
+;; approval page nor tokens.
+
+(define device-code-columns
+  "device_code_hash, client_id, scope, account_id, status, interval_seconds,
+   last_poll_at, expires_at")
+
+(define (device-code-from-row row)
+  (and row
+       (device-code (vector-ref row 0) (vector-ref row 1) (vector-ref row 2)
+                    (column->maybe (vector-ref row 3))
+                    (string->symbol (vector-ref row 4))
+                    (vector-ref row 5) (column->maybe (vector-ref row 6))
+                    (vector-ref row 7))))
+
+(define (store-device-code-add! st device-hash user-hash client-id scope
+                                interval now expires-at)
+  (exec st "INSERT INTO device_code (device_code_hash, user_code_hash, client_id,
+                                     scope, status, interval_seconds, expires_at,
+                                     created_at)
+            VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)"
+        device-hash user-hash client-id scope interval expires-at now))
+
+(define (store-device-code-by-user-code st user-hash)
+  (device-code-from-row
+   (one st (format "SELECT ~a FROM device_code WHERE user_code_hash = ?"
+                   device-code-columns)
+        user-hash)))
+
+(define (store-device-code-lookup st device-hash)
+  (device-code-from-row
+   (one st (format "SELECT ~a FROM device_code WHERE device_code_hash = ?"
+                   device-code-columns)
+        device-hash)))
+
+;; Approval is the only transition into `approved`, and it is refused once
+;; the grant expired: a code that outlived its window must not come back to
+;; life because someone typed it late.
+(define (store-device-code-approve! st device-hash account-id now)
+  (query-exec-count
+   st "UPDATE device_code SET status = 'approved', account_id = ?
+        WHERE device_code_hash = ? AND status = 'pending' AND expires_at > ?"
+   account-id device-hash now))
+
+(define (store-device-code-deny! st device-hash now)
+  (query-exec-count
+   st "UPDATE device_code SET status = 'denied'
+        WHERE device_code_hash = ? AND status = 'pending' AND expires_at > ?"
+   device-hash now))
+
+(define (store-device-code-touch! st device-hash now)
+  (exec st "UPDATE device_code SET last_poll_at = ? WHERE device_code_hash = ?"
+        now device-hash))
+
+;; RFC 8628 section 3.5: a poll that arrives too early earns `slow_down`
+;; and a longer interval for the rest of the grant's life, so a client that
+;; keeps its rhythm does not keep getting told off.
+(define (store-device-code-slow-down! st device-hash now step)
+  (query-exec-count
+   st "UPDATE device_code SET last_poll_at = ?, interval_seconds = interval_seconds + ?
+        WHERE device_code_hash = ?"
+   now step device-hash))
+
+;; The single-use step: only one caller can move `approved` to `consumed`,
+;; so two polls racing for the same grant cannot both get tokens. The guard
+;; lives in the UPDATE itself rather than in a read-then-write pair, and the
+;; row is read back afterwards for the account and scope it carried.
+(define (store-device-code-consume! st device-hash now)
+  (call/store
+   st
+   (lambda ()
+     (define db (store-db st))
+     (query-exec db "UPDATE device_code SET status = 'consumed'
+                      WHERE device_code_hash = ? AND status = 'approved'
+                        AND expires_at > ?"
+                 device-hash now)
+     (and (> (query-value db "SELECT changes()") 0)
+          (device-code-from-row
+           (query-maybe-row db
+                            (format "SELECT ~a FROM device_code WHERE device_code_hash = ?"
+                                    device-code-columns)
+                            device-hash))))))
+
