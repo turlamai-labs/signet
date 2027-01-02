@@ -7,7 +7,7 @@ EdDSA-signed ID tokens) is what relying parties see. Consumers use
 [oidc-client](https://github.com/turlamai-labs/oidc-client); token
 signing and verification come from [jose](https://github.com/turlamai-labs/jose).
 
-Status: v0.3 — password hashing (PBKDF2-HMAC-SHA256, OWASP
+Status: v0.4 — password hashing (PBKDF2-HMAC-SHA256, OWASP
 parameters), SQLite store (accounts, single-use email codes, login
 throttling, audit, OIDC clients, authorization codes, access tokens,
 refresh-token families), verification-code lifecycle with send
@@ -17,12 +17,13 @@ authorize-request validation (the RFC 6749 4.1.2.1 redirect-trust
 ladder), a signed login form (password or one-time code), PKCE S256
 redemption (RFC 7636), client authentication (public + PKCE, or
 client_secret), refresh-token rotation with reuse detection (RFC 6749
-section 6), userinfo bearer lookup, and the discovery/JWKS/error HTTP
-documents, plus the two surfaces past login: a self-service page
-(password reset by mailed code, the recent-login list behind a signed
-mail link, sign-out-everywhere) and a web admin console (password +
-mailbox code, server-side sessions). 443 behavior checks; vectors for
-PBKDF2, RFC 7636 appendix B, and the jose/oidc-client interop loops.
+section 6), userinfo bearer lookup, token introspection (RFC 7662) and
+revocation (RFC 7009), and the discovery/JWKS/error HTTP documents,
+plus the two surfaces past login: a self-service page (password reset
+by mailed code, the recent-login list behind a signed mail link,
+sign-out-everywhere) and a web admin console (password + mailbox code,
+server-side sessions). 493 behavior checks; vectors for PBKDF2, RFC
+7636 appendix B, and the jose/oidc-client interop loops.
 
 Known cost: pure-Racket PBKDF2 at the 600k default runs ~13.5 s
 per verify (issue #1). Where libcrypto binds, the same KDF runs
@@ -102,6 +103,31 @@ code redemption:
 Scopes are the three this issuer honours: `openid`, `email`,
 `offline_access`. Anything else is refused at the authorize endpoint
 instead of being stored and silently ignored.
+
+## Token introspection and revocation
+
+A resource server that receives a bearer token can ask this issuer what it
+is, instead of trusting the token's shape:
+
+```bash
+curl -s -u "$CLIENT_ID:$CLIENT_SECRET" -d token=$ACCESS_TOKEN \
+  https://id.example.com/introspect
+# {"active":true,"token_type":"Bearer","client_id":"...","sub":"7",
+#  "scope":"openid email offline_access","exp":1767300000}
+```
+
+- `/introspect` (RFC 7662) answers a confidential client only, about the
+  tokens that client was issued. Anything else — an unknown value, an expired
+  one, another product's token — answers `{"active":false}` with no further
+  detail, so a leaked secret cannot inventory somebody else's sessions.
+  `exp` is the token's real expiry.
+- `/revoke` (RFC 7009) is idempotent and always 200: revoking an unknown
+  token, or one belonging to another client, reveals nothing and changes
+  nothing. Revoking a refresh token takes its whole family, so the next
+  rotation cannot walk back in.
+- Both endpoints take HTTP Basic client authentication (advertised in
+  discovery as `introspection_endpoint_auth_methods_supported`), and their
+  responses carry `Cache-Control: no-store` — as do token responses.
 
 ## RP-initiated logout
 

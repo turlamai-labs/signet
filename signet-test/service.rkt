@@ -323,15 +323,16 @@
   (format "Basic ~a"
           (bytes->string/latin-1
            (base64-encode (string->bytes/utf-8 "conf-app:topsecret")))))
-(check-equal?
- (response-code
+(define conf-token-response
   (svc:handle-token
    ctx1
    `(("grant_type" . "authorization_code")
      ("code" . ,conf-code)
      ("redirect_uri" . ,redirect-uri))
    conf-basic))
- 200)
+(check-equal? (response-code conf-token-response) 200)
+(define conf-access-token
+  (hash-ref (json-of conf-token-response) 'access_token))
 ;; A wrong secret is a 401.
 (define conf-login2
   (svc:handle-authorize-post
@@ -362,6 +363,64 @@
                           ctx1 (format "Bearer ~a" access-token)))
                         'sub)
               (number->string account-id))
+
+;; /introspect and /revoke over HTTP: 200 for an authorised client, 401 for
+;; a bad secret, 405 for the wrong method. The Basic header carries the
+;; credential here, same as /token.
+(define introspected
+  (svc:handle-introspect
+   ctx1 `(("token" . ,conf-access-token)) conf-basic))
+(check-equal? (response-code introspected) 200)
+(check-equal? (hash-ref (json-of introspected) 'active) #t)
+(check-equal? (hash-ref (json-of introspected) 'client_id) "conf-app")
+;; A token from another client, asked about with conf-app's credential:
+;; indistinguishable from a token that never existed.
+(check-equal?
+ (response-code (svc:handle-introspect ctx1 `(("token" . ,access-token)) conf-basic))
+ 200)
+(check-equal?
+ (hash-ref (json-of (svc:handle-introspect ctx1 `(("token" . ,access-token))
+                                          conf-basic))
+           'active)
+ #f)
+(check-equal?
+ (response-code (svc:handle-introspect ctx1 `(("token" . "nope")) conf-basic))
+ 200)
+(check-equal?
+ (hash-ref (json-of (svc:handle-introspect ctx1 `(("token" . "nope")) conf-basic))
+           'active)
+ #f)
+(check-equal?
+ (response-code
+  (svc:handle-introspect
+   ctx1 `(("token" . ,conf-access-token))
+   (format "Basic ~a"
+           (bytes->string/latin-1
+            (base64-encode (string->bytes/utf-8 "conf-app:wrong"))))))
+ 401)
+;; Revocation answers an empty document, is idempotent, and the revoked
+;; bearer stops working.
+(check-equal?
+ (response-code (svc:handle-revoke ctx1 `(("token" . "nothing")) conf-basic))
+ 200)
+(check-equal?
+ (response-code
+  (svc:handle-revoke ctx1 `(("token" . ,conf-access-token)) conf-basic))
+ 200)
+(check-equal?
+ (response-code
+  (svc:handle-revoke ctx1 `(("token" . ,conf-access-token)) conf-basic))
+ 200)
+(check-equal?
+ (response-code
+  (svc:handle-userinfo ctx1 (format "Bearer ~a" conf-access-token)))
+ 401)
+(check-equal?
+ (response-code
+  (svc:route ctx1
+             (make-request #"GET" (string->url "https://id/introspect") '()
+                           (delay '()) #f "127.0.0.1" 80 "127.0.0.1")))
+ 405)
 
 ;; Discovery and JWKS documents answer over HTTP.
 (check-equal? (response-code (svc:handle-discovery ctx1)) 200)
