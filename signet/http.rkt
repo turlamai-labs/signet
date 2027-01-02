@@ -60,7 +60,8 @@
   [admin-login-response (->* () (#:notice (or/c symbol? #f)) response?)]
   [admin-page-response
    (->* (string? list? list? list? string?) (#:notice (or/c symbol? #f))
-        response?)]))
+        response?)]
+  [admin-client-secret-response (-> string? string? response?)]))
 
 (define (account-link-form-response #:notice [notice #f])
   (html-response (account-link-form-html #:notice notice)))
@@ -461,6 +462,18 @@
      "<p class=\"notice error\" role=\"alert\">该邮箱已经注册过了，请直接登录；忘记密码可在登录页重置。</p>"]
     [(eq? notice 'register-ok)
      "<p class=\"notice ok\" role=\"status\">账号已创建。</p>"]
+    [(eq? notice 'client-added)
+     "<p class=\"notice ok\" role=\"status\">客户端已新增。</p>"]
+    [(eq? notice 'client-rotated)
+     "<p class=\"notice ok\" role=\"status\">密钥已轮换，旧密钥立即失效。</p>"]
+    [(eq? notice 'client-deleted)
+     "<p class=\"notice ok\" role=\"status\">客户端已删除，其授权码与令牌已一并清理。</p>"]
+    [(eq? notice 'client-exists)
+     "<p class=\"notice error\" role=\"alert\">该 client_id 已存在，请换一个或轮换它的密钥。</p>"]
+    [(eq? notice 'client-missing)
+     "<p class=\"notice error\" role=\"alert\">找不到该客户端。</p>"]
+    [(eq? notice 'client-bad)
+     "<p class=\"notice error\" role=\"alert\">客户端表单不完整或 scope 为空。</p>"]
     [else "<p class=\"notice error\" role=\"alert\">操作失败，请重试。</p>"]))
 
 ;; --- password reset ---------------------------------------------------
@@ -642,6 +655,67 @@
            csrf (html-escape email))
    "</div></td></tr>"))
 
+(define (admin-client-row c csrf)
+  (define id (hash-ref c 'client-id))
+  (format (string-append
+           "<tr><td>~a</td><td>~a</td><td>~a</td><td>~a</td><td>"
+           "<form method=\"post\" action=\"/admin/action\" class=\"inline\">"
+           "<input type=\"hidden\" name=\"csrf\" value=\"~a\">"
+           "<input type=\"hidden\" name=\"action\" value=\"client-rotate\">"
+           "<input type=\"hidden\" name=\"client_id\" value=\"~a\">"
+           "<button type=\"submit\">轮换密钥</button></form>"
+           "<form method=\"post\" action=\"/admin/action\" class=\"inline\">"
+           "<input type=\"hidden\" name=\"csrf\" value=\"~a\">"
+           "<input type=\"hidden\" name=\"action\" value=\"client-delete\">"
+           "<input type=\"hidden\" name=\"client_id\" value=\"~a\">"
+           "<input type=\"hidden\" name=\"confirm\" value=\"delete\">"
+           "<button type=\"submit\" class=\"danger\">删除</button></form>"
+           "</td></tr>")
+          (html-escape id)
+          (html-escape (hash-ref c 'scope))
+          (html-escape (hash-ref c 'redirect-uris))
+          (yes-no (hash-ref c 'secret?))
+          csrf (html-escape id) csrf (html-escape id)))
+
+(define (admin-client-add-form csrf)
+  (string-append
+   "<form method=\"post\" action=\"/admin/action\" class=\"stack\">"
+   "<input type=\"hidden\" name=\"csrf\" value=\"" (html-escape csrf) "\">"
+   "<input type=\"hidden\" name=\"action\" value=\"client-add\">"
+   "<label>client_id<input name=\"client_id\" required "
+   "placeholder=\"publy\"></label>"
+   "<label>允许的 scope<input name=\"scope\" value=\"openid\">"
+   "<span class=\"hint\">空格分隔；机器调用者只能在此基础上申请</span></label>"
+   "<label>redirect_uri<input name=\"redirect_uris\" "
+   "placeholder=\"https://app.example.com/cb\">"
+   "<span class=\"hint\">空格分隔；纯机器调用可留空</span></label>"
+   "<label>密钥<select name=\"secret_mode\">"
+   "<option value=\"generate\">生成密钥（confidential）</option>"
+   "<option value=\"public\">无密钥（public，仅授权码 + PKCE）</option>"
+   "</select></label>"
+   "<button type=\"submit\" class=\"primary\">新增客户端</button>"
+   "</form>"))
+
+;; Shown exactly once, right after generation: the hash is what rests in
+;; the store, so there is no page that could show it again.
+(define (admin-client-secret-html client-id secret)
+  (page-html
+   "客户端密钥"
+   (string-append
+    "<main class=\"card wide\">"
+    "<h1>客户端密钥</h1>"
+    "<p class=\"notice ok\" role=\"status\">密钥只显示这一次，离开本页后无法再查看；"
+    "丢了就轮换，不要留下来源不明的副本。</p>"
+    "<p class=\"hint\">client_id</p>"
+    "<p class=\"code\">" (html-escape client-id) "</p>"
+    "<p class=\"hint\">client_secret</p>"
+    "<p class=\"code\">" (html-escape secret) "</p>"
+    "<p><a href=\"/admin\">返回管理后台</a></p>"
+    "</main>")))
+
+(define (admin-client-secret-response client-id secret)
+  (html-response (admin-client-secret-html client-id secret)))
+
 (define (admin-page-html admin-email accounts clients audits csrf
                          #:notice [notice #f])
   (define account-rows
@@ -649,13 +723,9 @@
         (apply string-append
                (for/list ([a (in-list accounts)]) (admin-account-row a csrf)))))
   (define client-rows
-    (if (null? clients) "<tr><td colspan=\"3\" class=\"muted\">暂无客户端。</td></tr>"
+    (if (null? clients) "<tr><td colspan=\"5\" class=\"muted\">暂无客户端。</td></tr>"
         (apply string-append
-               (for/list ([c (in-list clients)])
-                 (format "<tr><td>~a</td><td>~a</td><td>~a</td></tr>"
-                         (html-escape (hash-ref c 'client-id))
-                         (html-escape (hash-ref c 'redirect-uris))
-                         (yes-no (hash-ref c 'secret?)))))))
+               (for/list ([c (in-list clients)]) (admin-client-row c csrf)))))
   (define audit-rows
     (if (null? audits) "<tr><td colspan=\"4\" class=\"muted\">暂无记录。</td></tr>"
         (apply string-append
@@ -679,9 +749,13 @@
     "<p class=\"hint\">新增账号、改邮箱、发验证码、轮换密钥请用 signetctl；"
     "后台只做封禁、解禁与删除。管理员标记只能在 CLI 设置。</p>"
     "<h2>客户端</h2>"
-    "<table><thead><tr><th>client_id</th><th>redirect_uris</th>"
-    "<th>有密钥</th></tr></thead><tbody>"
+    "<table><thead><tr><th>client_id</th><th>scope</th><th>redirect_uris</th>"
+    "<th>有密钥</th><th>操作</th></tr></thead><tbody>"
     client-rows "</tbody></table>"
+    "<p class=\"hint\">scope 是这个客户端能申请的完整清单：授权码流程只能申请其中的子集，"
+    "机器调用者（client_credentials）也只能在其中取值。删除客户端会一并清掉它的授权码、"
+    "访问令牌并撤销它的 refresh 族。</p>"
+    (admin-client-add-form csrf)
     "<h2>最近审计</h2>"
     "<table><thead><tr><th>时间</th><th>类型</th><th>账号</th>"
     "<th>详情</th></tr></thead><tbody>"

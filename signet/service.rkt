@@ -563,6 +563,12 @@
     [(string=? token "not-found") 'not-found]
     [(string=? token "confirm") 'confirm]
     [(string=? token "csrf") 'csrf]
+    [(string=? token "client-added") 'client-added]
+    [(string=? token "client-rotated") 'client-rotated]
+    [(string=? token "client-deleted") 'client-deleted]
+    [(string=? token "client-exists") 'client-exists]
+    [(string=? token "client-missing") 'client-missing]
+    [(string=? token "client-bad") 'client-bad]
     [else #f]))
 
 (define (redirect-to uri #:headers [headers '()])
@@ -586,6 +592,7 @@
              'admin? (st:account-admin? a)))
    (for/list ([c (in-list (st:store-client-list store))])
      (hasheq 'client-id (st:client-id c)
+             'scope (st:client-scope c)
              'redirect-uris (string-join (st:client-redirect-uris c) " ")
              'secret? (and (st:client-secret-hash c) #t)))
    (for/list ([e (in-list (st:store-audit-list store #:limit 50))])
@@ -639,6 +646,65 @@
         (redirect-to "/admin"
                      #:headers (admin-cookie-header token (https-issuer? ctx)))])]))
 
+(define (client-id-shape? id)
+  (and (regexp-match? #px"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" id) #t))
+
+;; A scope token is an RFC 6749 section 3.3 scope-token; the allowlist is
+;; ours to write, but it must be storable and comparable verbatim.
+(define (scope-allowlist-normalize raw)
+  (define items
+    (filter (lambda (s) (not (string=? s "")))
+            (string-split (string-trim raw))))
+  (and (not (null? items))
+       (andmap (lambda (s) (and (regexp-match? #px"^[A-Za-z0-9._:-]+$" s) #t))
+               items)
+       (string-join items " ")))
+
+(define (split-space raw)
+  (filter (lambda (s) (not (string=? s ""))) (string-split (string-trim raw))))
+
+(define (client-secret-new)
+  (jose:base64url-encode (crypto-random-bytes 32)))
+
+;; Client administration answers with either a notice symbol (redirect
+;; back to the console) or a response: a fresh secret exists in exactly
+;; one place, the page that renders it, and the redirect cannot carry it.
+(define (admin-client-action store self-id action ref)
+  (define client-id (string-trim (or (ref "client_id") "")))
+  (define (audit kind)
+    (st:store-audit-add! store kind self-id client-id))
+  (define (rotate)
+    (define secret (client-secret-new))
+    (st:store-client-set-secret! store client-id secret)
+    (audit "admin-client-rotate")
+    (h:admin-client-secret-response client-id secret))
+  (cond
+    [(string=? action "client-add")
+     (define scope (scope-allowlist-normalize (or (ref "scope") "")))
+     (define redirects (split-space (or (ref "redirect_uris") "")))
+     (define public? (string=? (or (ref "secret_mode") "generate") "public"))
+     (cond
+       [(or (not (client-id-shape? client-id)) (not scope)
+            (and public? (null? redirects)))
+        "client-bad"]
+       [(st:store-client-lookup store client-id) "client-exists"]
+       [else
+        (define secret (and (not public?) (client-secret-new)))
+        (st:store-client-add! store client-id redirects #:secret secret #:scope scope)
+        (audit "admin-client-add")
+        (if secret (h:admin-client-secret-response client-id secret)
+            "client-added")])]
+    [(not (st:store-client-lookup store client-id)) "client-missing"]
+    [(string=? action "client-rotate") (rotate)]
+    [(string=? action "client-delete")
+     (cond
+       [(not (string=? (or (ref "confirm") "") "delete")) "confirm"]
+       [else
+        (st:store-client-delete! store client-id)
+        (audit "admin-client-delete")
+        "client-deleted"])]
+    [else "bad-action"]))
+
 (define (handle-admin-action ctx params #:cookie [cookie #f])
   (define (ref key)
     (define hit (assoc key params string=?))
@@ -658,6 +724,7 @@
        (st:store-audit-add! store kind self-id email))
      (define outcome
        (cond
+         [(string-prefix? action "client-") (admin-client-action store self-id action ref)]
          [(not account) "not-found"]
          [(and (= (st:account-id account) self-id)
                (or (string=? action "disable") (string=? action "delete")))
@@ -677,7 +744,9 @@
           "deleted"]
          [(string=? action "delete") "confirm"]
          [else "bad-action"]))
-     (redirect-to (string-append "/admin?n=" outcome))]))
+     (if (response? outcome)
+         outcome
+         (redirect-to (string-append "/admin?n=" outcome)))]))
 
 (define (handle-admin-logout ctx #:cookie [cookie #f])
   (ad:admin-session-close! (context-store ctx)

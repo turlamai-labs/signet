@@ -7,7 +7,7 @@ EdDSA-signed ID tokens) is what relying parties see. Consumers use
 [oidc-client](https://github.com/turlamai-labs/oidc-client); token
 signing and verification come from [jose](https://github.com/turlamai-labs/jose).
 
-Status: v0.5 — password hashing (PBKDF2-HMAC-SHA256, OWASP
+Status: v0.6 — password hashing (PBKDF2-HMAC-SHA256, OWASP
 parameters), SQLite store (accounts, single-use email codes, login
 throttling, audit, OIDC clients with a scope allowlist, authorization
 codes, access tokens, refresh-token families), verification-code
@@ -22,9 +22,10 @@ userinfo bearer lookup, token introspection (RFC 7662) and revocation
 (RFC 7009), and the discovery/JWKS/error HTTP documents, plus the two
 surfaces past login: a self-service page (password reset by mailed code,
 the recent-login list behind a signed mail link, sign-out-everywhere) and
-a web admin console (password + mailbox code, server-side sessions). 528
-behavior checks; vectors for PBKDF2, RFC 7636 appendix B, and the
-jose/oidc-client interop loops.
+a web admin console (password + mailbox code, server-side sessions,
+client add/rotate/delete with one-time secret display). 585 behavior
+checks; vectors for PBKDF2, RFC 7636 appendix B, and the jose/oidc-client
+interop loops.
 
 Known cost: pure-Racket PBKDF2 at the 600k default runs ~13.5 s
 per verify (issue #1). Where libcrypto binds, the same KDF runs
@@ -44,7 +45,9 @@ accelerated KDF (optional — the pure path always works).
 `examples/signetctl.rkt` is the whole administration surface: accounts,
 OIDC clients, signing keys and the audit read-back, all through the
 library's own store, password and code APIs so hashing parameters and
-normalization live in exactly one place.
+normalization live in exactly one place. Client add/rotate/delete is also
+available in the web console; the CLI stays the scriptable path and the
+only place to set the admin flag.
 
 ```bash
 racket examples/signetctl.rkt signet.db add-client portal - https://app.example.com/cb
@@ -168,15 +171,27 @@ page.
 
 `/admin` is a three-screen console: login (account password **and** a
 live mailbox code), the dashboard (accounts with disable/enable/delete,
-clients, the last 50 audit rows), and logout. Sessions are server-side
-rows — twelve hours absolute, cookie `signet_admin` scoped to `/admin`
-with `HttpOnly` + `SameSite=Strict` (+ `Secure` on an https issuer) —
-and every form carries a per-session csrf token. Demoting or disabling
-an admin from the CLI ends their session on the next request.
+clients with add/rotate-secret/delete, the last 50 audit rows), and
+logout. Sessions are server-side rows — twelve hours absolute, cookie
+`signet_admin` scoped to `/admin` with `HttpOnly` + `SameSite=Strict`
+(+ `Secure` on an https issuer) — and every form carries a per-session
+csrf token. Demoting or disabling an admin from the CLI ends their
+session on the next request.
+
+Client administration in the console keeps the one property the CLI
+offers and a web page cannot: a generated secret is shown exactly once,
+on the page that returns it, and only its sha256 rests in the store.
+Rotating replaces the hash in a single statement and takes effect on the
+next request; deleting a client also deletes its authorization codes and
+bearer tokens and revokes its refresh families, so a deregistered product
+stops working immediately rather than when its tokens age out (a revoked
+refresh row is kept, not deleted, so a later replay still trips the
+family detector). The allowlist is edited here: authorize requests may
+ask for any subset of it, and `client_credentials` may not exceed it.
 
 Who is an admin is only ever set from the CLI (`set-admin`); the console
-cannot grant the flag, add accounts, change addresses or rotate keys —
-those stay in `signetctl`.
+cannot grant the flag, add accounts or change addresses — those stay in
+`signetctl`.
 
 ## Deployment
 
