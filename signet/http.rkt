@@ -61,7 +61,13 @@
   [admin-page-response
    (->* (string? list? list? list? string?) (#:notice (or/c symbol? #f))
         response?)]
-  [admin-client-secret-response (-> string? string? response?)]))
+  [admin-client-secret-response (-> string? string? response?)]
+  [device-code-page-response
+   (->* () (#:error (or/c symbol? #f) #:user-code string?) response?)]
+  [device-approve-page-response
+   (->* (string? string? string?) (#:error (or/c symbol? #f)) response?)]
+  [device-result-response (-> boolean? response?)]
+  [device-authorization-response (-> hash? response?)]))
 
 (define (account-link-form-response #:notice [notice #f])
   (html-response (account-link-form-html #:notice notice)))
@@ -86,6 +92,9 @@
    'end_session_endpoint (string-append issuer "/logout")
    'introspection_endpoint (string-append issuer "/introspect")
    'revocation_endpoint (string-append issuer "/revoke")
+   ;; RFC 8628 section 3.1: the device starts here and a person approves on
+   ;; the human-facing page named by verification_uri.
+   'device_authorization_endpoint (string-append issuer "/device_authorization")
    'response_types_supported '("code")
    'subject_types_supported '("public")
    'id_token_signing_alg_values_supported '("EdDSA")
@@ -95,7 +104,8 @@
    'introspection_endpoint_auth_methods_supported '("client_secret_basic")
    'revocation_endpoint_auth_methods_supported '("client_secret_basic")
    'grant_types_supported '("authorization_code" "refresh_token"
-                            "client_credentials")
+                            "client_credentials"
+                            "urn:ietf:params:oauth:grant-type:device_code")
    'claims_supported '("sub" "iss" "aud" "exp" "iat" "auth_time"
                        "nonce" "azp" "email" "email_verified")
    'code_challenge_methods_supported '("S256")))
@@ -319,6 +329,114 @@
    '()
    (list (string->bytes/utf-8
           (login-form-html action-url request #:error error)))))
+
+;; --- device authorization pages (RFC 8628 section 3.3) ----------------
+
+;; The person-facing half of a device grant. Nothing here echoes what was
+;; typed back into the page: a wrong code is a fixed line, and the code
+;; that reaches the form is the one the server read back out of the store.
+(define (device-code-page-html #:error [error #f] #:user-code [user-code ""])
+  (string-append
+   "<!DOCTYPE html>\n"
+   "<html lang=\"zh\"><head><meta charset=\"utf-8\">"
+   "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+   "<title>设备登录</title>"
+   "<style>" page-css "</style></head><body>"
+   "<main class=\"card\">"
+   "<h1>设备登录</h1>"
+   "<p class=\"sub\">在这台设备上输入屏幕上显示的代码</p>"
+   (device-notice-html error)
+   "<form method=\"post\" action=\"/device\">"
+   "<label>设备代码<input name=\"user_code\" required "
+   "autocomplete=\"off\" autocapitalize=\"characters\" "
+   "value=\"" (html-escape user-code) "\"></label>"
+   "<button type=\"submit\" name=\"intent\" value=\"check\" "
+   "class=\"primary\">继续</button>"
+   "</form>"
+   "<p class=\"hint\">代码显示的几分钟内有效；批准后设备就能拿到它自己的登录状态。</p>"
+   "</main></body></html>\n"))
+
+(define (device-notice-html error)
+  (cond
+    [(not error) ""]
+    [(eq? error 'unknown-code)
+     "<p class=\"notice error\" role=\"alert\">代码无效或已过期，请在设备上重新发起。</p>"]
+    [(eq? error 'expired)
+     "<p class=\"notice error\" role=\"alert\">代码已过期，请在设备上重新发起。</p>"]
+    [(eq? error 'closed)
+     "<p class=\"notice error\" role=\"alert\">这个代码已经处理过了，请在设备上重新发起。</p>"]
+    [(eq? error 'bad-credentials)
+     "<p class=\"notice error\" role=\"alert\">邮箱、密码或验证码不正确。</p>"]
+    [(eq? error 'throttled)
+     "<p class=\"notice error\" role=\"alert\">尝试次数过多，请稍后再试。</p>"]
+    [(eq? error 'no-credentials)
+     "<p class=\"notice error\" role=\"alert\">请填写密码或邮箱验证码。</p>"]
+    [(eq? error 'code-sent)
+     "<p class=\"notice ok\" role=\"status\">验证码已发送，请查收邮件。</p>"]
+    [else "<p class=\"notice error\" role=\"alert\">操作失败，请重试。</p>"]))
+
+;; Approval is a login plus a yes: the same credential fields the authorize
+;; form uses, with the device code carried in a hidden field instead of a
+;; signed request (the code is already a server-side row, so there is
+;; nothing to sign).
+(define (device-approve-page-html user-code client-id scope
+                                  #:error [error #f])
+  (string-append
+   "<!DOCTYPE html>\n"
+   "<html lang=\"zh\"><head><meta charset=\"utf-8\">"
+   "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+   "<title>批准设备登录</title>"
+   "<style>" page-css "</style></head><body>"
+   "<main class=\"card\">"
+   "<h1>批准这台设备</h1>"
+   "<p class=\"sub\">" (html-escape client-id) " 想让这台设备以您的账号登录</p>"
+   "<p class=\"hint\">将获得的权限：" (html-escape scope) "</p>"
+   (device-notice-html error)
+   "<form method=\"post\" action=\"/device\">"
+   "<input type=\"hidden\" name=\"user_code\" value=\"" (html-escape user-code) "\">"
+   "<label>邮箱<input type=\"email\" name=\"email\" required "
+   "autocomplete=\"username\"></label>"
+   "<label>密码<input type=\"password\" name=\"password\" "
+   "autocomplete=\"current-password\"></label>"
+   "<label>一次性验证码<input name=\"code\" inputmode=\"numeric\" "
+   "autocomplete=\"one-time-code\">"
+   "<span class=\"hint\">无密码登录：先点下方「发送验证码」</span></label>"
+   "<button type=\"submit\" name=\"intent\" value=\"approve\" "
+   "class=\"primary\">批准登录</button>"
+   "<button type=\"submit\" name=\"intent\" value=\"deny\" "
+   "class=\"danger\">拒绝</button>"
+   "<button type=\"submit\" name=\"intent\" value=\"send\" "
+   "class=\"secondary\">发送验证码</button>"
+   "</form>"
+   "</main></body></html>\n"))
+
+;; The device screen never shows who approved: the code is the only thing
+;; tying the two surfaces together, and naming the account would let
+;; anyone holding a code learn an address.
+(define (device-result-page-html approved?)
+  (page-html
+   (if approved? "已批准" "已拒绝")
+   (string-append
+    "<main class=\"card\">"
+    "<h1>" (if approved? "已批准这台设备" "已拒绝这台设备") "</h1>"
+    "<p class=\"sub\">"
+    (if approved? "可以回到设备上，它会自动完成登录。" "设备不会拿到任何令牌。")
+    "</p>"
+    "</main>")))
+
+(define (device-code-page-response #:error [error #f] #:user-code [user-code ""])
+  (html-response (device-code-page-html #:error error #:user-code user-code)))
+
+(define (device-approve-page-response user-code client-id scope
+                                      #:error [error #f])
+  (html-response (device-approve-page-html user-code client-id scope
+                                           #:error error)))
+
+(define (device-result-response approved?)
+  (html-response (device-result-page-html approved?)))
+
+(define (device-authorization-response document)
+  (credential-response document))
 
 ;; RFC 6749 section 4.1.2.1: an invalid client/redirect renders an
 ;; error page; a validated redirect carries the error back instead.

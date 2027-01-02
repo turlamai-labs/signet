@@ -119,6 +119,28 @@
                       (listof (cons/c string? string?)))
         (#:now exact-nonnegative-integer?)
         (or/c token-success? oauth-failure?))]
+  [device-grant? (-> any/c boolean?)]
+  [device-grant-device-code (-> device-grant? string?)]
+  [device-grant-user-code (-> device-grant? string?)]
+  [device-grant-expires-in (-> device-grant? exact-positive-integer?)]
+  [device-grant-interval (-> device-grant? exact-positive-integer?)]
+  [device-code-ttl-seconds exact-positive-integer?]
+  [device-code-grant-type string?]
+  [device-authorize!
+   (->* (store:store? string? (or/c string? #f))
+        (#:now exact-nonnegative-integer?)
+        (or/c device-grant? oauth-failure?))]
+  [device-lookup-user-code
+   (->* (store:store? string?) (#:now exact-nonnegative-integer?)
+        (or/c store:device-code? #f))]
+  [device-approve!
+   (->* (store:store? string? string? (or/c string? #f) (or/c string? #f))
+        (#:approve? boolean? #:now exact-nonnegative-integer?)
+        symbol?)]
+  [device-code-poll!
+   (->* (store:store? tok:keyring? string? string? string?)
+        (#:now exact-nonnegative-integer?)
+        (or/c token-success? oauth-failure?))]
   [userinfo
    (->* (store:store? string?)
         (#:now exact-nonnegative-integer?)
@@ -293,26 +315,39 @@
 (define (login! st ring email password otp ar
                 #:now [now (current-seconds)]
                 #:user-agent [user-agent #f])
+  (define-values (account reason key)
+    (credential-attempt st email password otp #:now now))
+  (cond
+    [(not account) (login-retry reason)]
+    [else (succeed-login st ring account ar now key user-agent)]))
+
+;; One credential decision, shared by the authorize form and the device
+;; approval page: same throttle window, same audit vocabulary, same
+;; verified-email upgrade when the proof is a mailbox code. Returns the
+;; account (or #f), the retry reason, and the throttle key the success
+;; path has to reset.
+(define (credential-attempt st email password otp #:now now)
   (define key (format "login:~a" (string-downcase (string-trim (or email "")))))
   (define attempts (store:store-throttle-hit! st key login-window-seconds
                                               login-attempt-limit))
   (cond
     [(> attempts login-attempt-limit)
      (store:store-audit-add! st "login-throttled" #f key)
-     (login-retry 'throttled)]
+     (values #f 'throttled key)]
     [else
      (define account (store:store-account-by-email st (or email "")))
      (cond
        ;; Same answer shape for unknown email, wrong password, and
        ;; disabled accounts.
-       [(not account) (fail-login st #f key)]
-       [(store:account-disabled? account) (fail-login st account key)]
+       [(not account) (fail-login st #f key) (values #f 'bad-credentials key)]
+       [(store:account-disabled? account)
+        (fail-login st account key) (values #f 'bad-credentials key)]
        [(non-empty-string? password)
         (if (and (store:account-password-hash account)
                  (pw:verify-password password
                                      (store:account-password-hash account)))
-            (succeed-login st ring account ar now key user-agent)
-            (fail-login st account key))]
+            (values account #f key)
+            (begin (fail-login st account key) (values #f 'bad-credentials key)))]
        [(non-empty-string? otp)
         (if (codes:check-code! st (store:account-id account) "login" otp
                                #:now now)
@@ -320,9 +355,9 @@
               ;; A live code from the mailbox is proof of possession.
               (store:store-account-set-email-verified!
                st (store:account-id account))
-              (succeed-login st ring account ar now key user-agent))
-            (fail-login st account key))]
-       [else (login-retry 'no-credentials)])]))
+              (values account #f key))
+            (begin (fail-login st account key) (values #f 'bad-credentials key)))]
+       [else (values #f 'no-credentials key)])]))
 
 (define (fail-login st account key)
   (store:store-audit-add! st "login-fail"
@@ -514,20 +549,23 @@
 
 ;; --- token exchange ---------------------------------------------------
 
-;; Three grants share the door: authorization_code (RFC 6749 4.1.3),
-;; refresh_token (section 6) and client_credentials (section 4.4). Each one
-;; binds the presented credential to the authenticated client before
-;; anything else is believed.
+;; Four grants share the door: authorization_code (RFC 6749 4.1.3),
+;; refresh_token (section 6), client_credentials (section 4.4) and the
+;; device_code grant (RFC 8628 3.4). Each one binds the presented
+;; credential to the authenticated client before anything else is believed.
+(define device-code-grant-type
+  "urn:ietf:params:oauth:grant-type:device_code")
+
 (define (token-exchange! st ring issuer client-id client-secret params
                          #:now [now (current-seconds)])
   (define (failure status error description)
     (oauth-failure status error description))
   (define grant (or (param-ref params "grant_type") ""))
   (cond
-    [(not (member grant '("authorization_code" "refresh_token"
-                          "client_credentials")))
+    [(not (member grant (list "authorization_code" "refresh_token"
+                              "client_credentials" device-code-grant-type)))
      (failure 400 "unsupported_grant_type"
-              "supported grant types: authorization_code, refresh_token, client_credentials")]
+              "supported grant types: authorization_code, refresh_token, client_credentials, urn:ietf:params:oauth:grant-type:device_code")]
     [else
      (define client (client-authenticate st client-id client-secret))
      (cond
@@ -541,6 +579,9 @@
         (failure 401 "invalid_client" "client authentication failed")]
        [(string=? grant "client_credentials")
         (redeem-client-credentials st client params #:now now #:failure failure)]
+       [(string=? grant device-code-grant-type)
+        (device-code-poll! st ring issuer client-id
+                           (param-ref params "device_code") #:now now)]
        [(string=? grant "refresh_token")
         (redeem-refresh-token st ring issuer client client-id params
                               #:now now #:failure failure)]
@@ -763,8 +804,206 @@
   (token-success id-token access-token access-token-ttl-seconds scope
                  refresh-token))
 
-;; --- introspection and revocation (RFC 7662, RFC 7009) ----------------
+;; --- device authorization (RFC 8628) ----------------------------------
 
+;; A device with no browser asks for a grant, shows a short code, and polls
+;; until a person approves it elsewhere. Lifetime is minutes: the person is
+;; standing next to the device, not signing up for something new.
+(define device-code-ttl-seconds 600)
+;; RFC 8628 section 3.5: the poll interval is a floor, not a schedule, and
+;; a client that ignores it is told to slow down rather than hammered back.
+(define device-poll-interval-seconds 5)
+(define device-slow-down-step-seconds 5)
+;; Section 6.1: a 20-character alphabet with no vowels (so no code spells a
+;; word) and no characters that read alike at small sizes.
+(define device-user-code-alphabet "BCDFGHJKLMNPQRSTVWXZ")
+(define device-user-code-length 8)
+
+(struct device-grant (device-code user-code expires-in interval)
+  #:transparent)
+
+;; The user code is typed by hand, so it is compared in one canonical form:
+;; upper case, hyphens and spaces dropped.
+(define (device-user-code-normalize code)
+  (list->string
+   (for/list ([c (in-string (string-upcase (or code "")))]
+              #:unless (or (char=? c #\-) (char=? c #\space)))
+     c)))
+
+(define (device-user-code-hash code)
+  (codes:sha256-hex
+   (string-append "user:" (device-user-code-normalize code))))
+
+(define (fresh-user-code)
+  (define raw
+    (apply string-append
+           (for/list ([i (in-range device-user-code-length)])
+             (string (string-ref device-user-code-alphabet
+                                 (random (string-length device-user-code-alphabet)))))))
+  (string-append (substring raw 0 4) "-" (substring raw 4 8)))
+
+;; RFC 8628 section 3.1: the client identifies itself but cannot keep a
+;; secret on a device nobody trusts yet, so this endpoint asks only which
+;; registered client is calling. Scope, when given, has to sit inside the
+;; allowlist an operator registered — otherwise a device could ask for a
+;; product's scopes by guessing.
+(define (device-authorize! st client-id requested-scope
+                           #:now [now (current-seconds)])
+  (define client (store:store-client-lookup st client-id))
+  (define allowed
+    (and client (string-split (store:client-scope client) " ")))
+  (define asked
+    (if (non-empty-string? requested-scope)
+        (string-split requested-scope " ")
+        allowed))
+  (cond
+    [(not client)
+     (store:store-audit-add! st "device-unknown-client" #f client-id)
+     (oauth-failure 400 "invalid_client" "unknown client")]
+    [(for/or ([s (in-list asked)] #:unless (and (member s allowed) #t)) #t)
+     (store:store-audit-add! st "device-scope" #f client-id)
+     (oauth-failure 400 "invalid_scope"
+                    "requested scope exceeds what this client may ask for")]
+    [else
+     (define scope (string-join asked " "))
+     (define device-code (jose:base64url-encode (crypto-random-bytes 32)))
+     (define user-code (fresh-user-code))
+     (store:store-device-code-add!
+      st (codes:sha256-hex device-code) (device-user-code-hash user-code)
+      client-id scope device-poll-interval-seconds now
+      (+ now device-code-ttl-seconds))
+     (store:store-audit-add! st "device-requested" #f client-id)
+     (device-grant device-code user-code device-code-ttl-seconds
+                   device-poll-interval-seconds)]))
+
+;; The verification screen: does this typed code name a live grant?
+(define (device-lookup-user-code st user-code #:now [now (current-seconds)])
+  (define row (and (non-empty-string? (device-user-code-normalize user-code))
+                   (store:store-device-code-by-user-code
+                    st (device-user-code-hash user-code))))
+  (cond
+    [(not row) #f]
+    [(<= (store:device-code-expires-at row) now) #f]
+    [else row]))
+
+;; Approving is a login: the person proves the account, then says yes to
+;; this client. Denying is recorded just as plainly — a device that was
+;; refused must not be able to be approved later by replay.
+(define (device-approve! st user-code email password otp
+                         #:approve? [approve? #t]
+                         #:now [now (current-seconds)])
+  (define row (device-lookup-user-code st user-code #:now now))
+  (cond
+    [(not row) 'unknown-code]
+    ;; A grant that was already approved, denied or spent is closed: saying
+    ;; so keeps a second visit from looking like a fresh decision, and stops
+    ;; a denial from being talked out of by replay.
+    [(not (eq? (store:device-code-status row) 'pending))
+     (store:store-audit-add! st "device-approve-closed" #f
+                             (store:device-code-client-id row))
+     'closed]
+    [(not approve?)
+     (store:store-device-code-deny! st (store:device-code-hash row) now)
+     (store:store-audit-add! st "device-denied" #f
+                             (store:device-code-client-id row))
+     'denied]
+    [else
+     (define-values (account reason key)
+       (credential-attempt st email password otp #:now now))
+     (cond
+       [(not account) reason]
+       [else
+        (define updated?
+          (store:store-device-code-approve!
+           st (store:device-code-hash row) (store:account-id account) now))
+        (cond
+          [(zero? updated?) 'expired]
+          [else
+           (store:store-throttle-reset! st key)
+           (store:store-audit-add! st "device-approved"
+                                   (store:account-id account)
+                                   (store:device-code-client-id row))
+           (store:store-login-event-add! st (store:account-id account) #f
+                                         (store:device-code-client-id row))
+           'approved])])]))
+
+;; Polling: the device presents its own code, and the answer is the RFC's
+;; four states. `slow_down` also raises the stored interval by five
+;; seconds, so the next poll of a badly written client is judged against
+;; the interval it was actually told.
+(define (device-code-poll! st ring issuer client-id device-code
+                           #:now [now (current-seconds)])
+  (define (failure error description)
+    (oauth-failure 400 error description))
+  (define hash (and (non-empty-string? device-code)
+                    (codes:sha256-hex device-code)))
+  (define row (and hash (store:store-device-code-lookup st hash)))
+  (cond
+    [(not row)
+     (store:store-audit-add! st "token-bad-device-code" #f client-id)
+     (failure "invalid_grant" "unknown device code")]
+    [(not (string=? (store:device-code-client-id row) client-id))
+     (store:store-audit-add! st "token-device-wrong-client" #f client-id)
+     (failure "invalid_grant" "the device code was issued to another client")]
+    [(<= (store:device-code-expires-at row) now)
+     (store:store-audit-add! st "device-expired" #f client-id)
+     (failure "expired_token" "the device code expired")]
+    [(eq? (store:device-code-status row) 'denied)
+     (failure "access_denied" "the user denied the request")]
+    [(eq? (store:device-code-status row) 'consumed)
+     (store:store-audit-add! st "device-replay" #f client-id)
+     (failure "invalid_grant" "the device code was already used")]
+    [else
+     (define last (store:device-code-last-poll-at row))
+     (cond
+       [(and last (< (- now last) (store:device-code-interval row)))
+        (store:store-device-code-slow-down! st hash now
+                                           device-slow-down-step-seconds)
+        (failure "slow_down" "polling faster than the interval allows")]
+       [else
+        (store:store-device-code-touch! st hash now)
+        (cond
+          [(eq? (store:device-code-status row) 'pending)
+           (failure "authorization_pending" "the user has not approved yet")]
+          [else
+           ;; Only one poll can move approved -> consumed.
+           (define claimed (store:store-device-code-consume! st hash now))
+           (cond
+             [(not claimed)
+              (store:store-audit-add! st "device-replay" #f client-id)
+              (failure "invalid_grant" "the device code was already used")]
+             [else
+              (issue-device-tokens st ring issuer client-id claimed now)])])])]))
+
+(define (issue-device-tokens st ring issuer client-id row now)
+  (define account-id (store:device-code-account-id row))
+  (define account (store:store-account-by-id st account-id))
+  (define scope (store:device-code-scope row))
+  (cond
+    [(not account)
+     (store:store-audit-add! st "token-gone-account" #f client-id)
+     (oauth-failure 400 "invalid_grant" "account no longer exists")]
+    [else
+     (define access-token (issue-access-token st account-id client-id scope now))
+     (define id-token
+       (and (scope-has-openid? scope)
+            (tok:issue-id-token
+             ring issuer (number->string account-id) client-id
+             #:extra-claims (hasheq 'azp client-id
+                                    'auth_time now
+                                    'email (store:account-email account)
+                                    'email_verified
+                                    (store:account-email-verified? account))
+             #:now now)))
+     (define refresh-token
+       (and (member "offline_access" (scope-items scope))
+            (issue-refresh-token st client-id account-id scope
+                                 (new-family-id) now)))
+     (store:store-audit-add! st "token-issued-device" account-id client-id)
+     (token-success id-token access-token access-token-ttl-seconds scope
+                    refresh-token)]))
+
+;; --- introspection and revocation (RFC 7662, RFC 7009) ----------------
 ;; Only a confidential client may look at a token, and only at the tokens it
 ;; was issued. A resource server that needs to validate bearer tokens is a
 ;; client of its own; keeping the answer scoped to the issuer means a leaked

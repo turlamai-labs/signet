@@ -7,23 +7,23 @@ EdDSA-signed ID tokens) is what relying parties see. Consumers use
 [oidc-client](https://github.com/turlamai-labs/oidc-client); token
 signing and verification come from [jose](https://github.com/turlamai-labs/jose).
 
-Status: v0.6 — password hashing (PBKDF2-HMAC-SHA256, OWASP
+Status: v0.7 — password hashing (PBKDF2-HMAC-SHA256, OWASP
 parameters), SQLite store (accounts, single-use email codes, login
 throttling, audit, OIDC clients with a scope allowlist, authorization
-codes, access tokens, refresh-token families), verification-code
+codes, access tokens, refresh-token families, device grants), verification-code
 lifecycle with send throttling, an injectable Resend SMTP mailer, Ed25519
 keyring with rotation, ID-token issuance, and the full code-flow surface:
 authorize-request validation (the RFC 6749 4.1.2.1 redirect-trust
 ladder), a signed login form (password or one-time code), PKCE S256
 redemption (RFC 7636), client authentication (public + PKCE, or
 client_secret), refresh-token rotation with reuse detection (RFC 6749
-section 6), client-credentials tokens for machine callers (section 4.4),
+section 6), client-credentials tokens for machine callers (section 4.4), device authorization for devices with no browser (RFC 8628, the approval screen sharing the login throttle and audit trail),
 userinfo bearer lookup, token introspection (RFC 7662) and revocation
 (RFC 7009), and the discovery/JWKS/error HTTP documents, plus the two
 surfaces past login: a self-service page (password reset by mailed code,
 the recent-login list behind a signed mail link, sign-out-everywhere) and
 a web admin console (password + mailbox code, server-side sessions,
-client add/rotate/delete with one-time secret display). 585 behavior
+client add/rotate/delete with one-time secret display). 675 behavior
 checks; vectors for PBKDF2, RFC 7636 appendix B, and the jose/oidc-client
 interop loops.
 
@@ -156,6 +156,50 @@ curl -s -u "$CLIENT_ID:$CLIENT_SECRET" -d grant_type=client_credentials \
 - The token is a real bearer for introspection — `sub` is the client id
   (RFC 9068 §2.2) — but `userinfo` says nothing about it: there is no user
   behind it, and the endpoint must not invent one.
+
+## Devices with no browser
+
+A television, a set-top box, a CLI on a headless machine: none of them can
+show a login page or keep a secret. RFC 8628 splits the flow in two — the
+device asks for a grant, a person approves it somewhere they are already
+signed in:
+
+```bash
+# on the device
+curl -s -d client_id=tv https://id.example.com/device_authorization
+# {"device_code":"...","user_code":"MBRT-HCCV",
+#  "verification_uri":"https://id.example.com/device",
+#  "verification_uri_complete":"https://id.example.com/device?user_code=MBRT-HCCV",
+#  "expires_in":600,"interval":5}
+
+# the device shows MBRT-HCCV and polls with its own code
+curl -s -d grant_type=urn:ietf:params:oauth:grant-type:device_code \
+  -d client_id=tv -d device_code="$DEVICE_CODE" https://id.example.com/token
+```
+
+- The short code is typed by hand, so it is eight characters from an
+  alphabet with no vowels and no look-alike letters, grouped `XXXX-XXXX`.
+  Case and hyphens are dropped before the lookup: `mbrt-hccv` finds
+  `MBRT-HCCV`. Codes live ten minutes — the person is standing next to the
+  device, not signing up for anything.
+- The device endpoint asks **only** which client is calling: a device has no
+  safe place for a client secret. Scope, when the device asks for any, is
+  still bounded by that client's allowlist; beyond it is `invalid_scope` and
+  nothing is created.
+- Approval is a login: the same password, the same mailbox code, the same
+  five-attempts-per-fifteen-minutes window and audit words as the sign-in
+  form. A denial is recorded as plainly as a yes, and a decided code cannot
+  be decided again.
+- Polling answers with the RFC's four states: `authorization_pending`,
+  `slow_down` (which also raises the stored interval by five seconds, so the
+  rhythm a client is judged by is the one it was told about), `access_denied`
+  and `expired_token`. The device code is spent exactly once — a second poll
+  with the same code is `invalid_grant`, and two polls racing for one grant
+  cannot both get tokens.
+- What comes back is an ordinary user token: `userinfo` answers with the
+  person, an ID token when the scope carries `openid`, and a refresh half
+  only when the device asked for `offline_access` (a device that keeps no
+  secret should not ask).
 
 ## RP-initiated logout
 

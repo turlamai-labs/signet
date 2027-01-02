@@ -163,6 +163,16 @@ racket -e '(require signet/password) (displayln (libcrypto-pbkdf2-available?))'
 | `database is locked` | 两个进程开着同一个 DB（比如 signetctl 和服务） | 只读类操作可以并存，写操作串行；不要跑第二个服务实例 |
 | 服务起不来 | `journalctl -u signet` 首行 | 先看 `SIGNET_DB` 目录权限（systemd `StateDirectory` 0700，用户必须是 `signet`） |
 
+## 设备授权（RFC 8628）
+
+给没有浏览器、也没有安全存密钥的地方用：电视、机顶盒、无头机器。
+
+- 设备打 `/device_authorization`（只带 `client_id`，不需要也不该有密钥），拿到 `device_code`（长、只存 sha256）、`user_code`（8 位、无元音、`XXXX-XXXX`）和 `verification_uri`。码 10 分钟有效。
+- 人在任何一台已登录的机器上打开 `/device` 输短码、用密码或邮件码确认，页面只显示「哪个客户端想以你的账号登录」和「将获得的权限」，不显示账号本身。批准就是一次登录：同一节流窗口（每个邮箱 15 分钟 5 次）、同一套审计词（`device-requested` / `device-approved` / `device-denied` / `device-approve-closed` / `device-expired` / `device-replay` / `token-issued-device`）。
+- 设备按拿到 `slow_down` 之后抬高的间隔轮询，直到 `authorization_pending` 变成令牌，或收到 `access_denied` / `expired_token` / `invalid_grant`（后两者含短码已被消费）。
+- 排查：`audit-query --kind=device-requested --limit=50` 看设备端；`--kind=device-approved` 看是谁批准的；`device-replay` 密集意味着有客户端在重复使用同一个 `device_code`，应当换实现而不是放宽服务端。
+- `device_code` 行不会自动删除，过期的行对每次读取都不可见；量级很小，跟着 `audit` 一样按需手动裁（`sqlite3 $SIGNET_DB "delete from device_code where expires_at < strftime('%s','now') - 86400"`）。不要在服务运行时做长事务。
+
 ## 自助页面与管理后台
 
 两处页面的边界固定，改动前先读这一节。

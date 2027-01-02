@@ -57,6 +57,10 @@
   [admin-cookie-clear (-> boolean? (listof header?))]
   [handle-token (-> context? (listof (cons/c string? string?))
                     (or/c string? #f) response?)]
+  [handle-device-authorization (-> context? (listof (cons/c string? string?))
+                                    (or/c string? #f) response?)]
+  [handle-device-get (-> context? (listof (cons/c string? string?)) response?)]
+  [handle-device-post (-> context? (listof (cons/c string? string?)) response?)]
   [handle-userinfo (-> context? (or/c string? #f) response?)]
   [handle-introspect (-> context? (listof (cons/c string? string?))
                          (or/c string? #f) response?)]
@@ -319,6 +323,114 @@
        (f:oauth-failure-error result)
        (f:oauth-failure-description result)
        #:status (if (= 401 (f:oauth-failure-status result)) 401 400))))
+
+;; POST /device_authorization (RFC 8628 section 3.1). The device names its
+;; client and asks for scopes; a person approves later on /device.
+(define (handle-device-authorization ctx params basic-header)
+  (define-values (basic-id _secret) (client-credentials params basic-header))
+  (define client-id (or basic-id (form-ref params "client_id") ""))
+  (define result
+    (f:device-authorize! (context-store ctx) client-id
+                         (form-ref params "scope")))
+  (cond
+    [(f:device-grant? result)
+     (define issuer (config-issuer (context-config ctx)))
+     (define user-code (f:device-grant-user-code result))
+     (h:device-authorization-response
+      (hasheq 'device_code (f:device-grant-device-code result)
+              'user_code user-code
+              'verification_uri (string-append issuer "/device")
+              'verification_uri_complete
+              (string-append issuer "/device?user_code=" user-code)
+              'expires_in (f:device-grant-expires-in result)
+              'interval (f:device-grant-interval result)))]
+    [else
+     (h:oauth-error-response
+      (f:oauth-failure-error result)
+      (f:oauth-failure-description result)
+      #:status 400)]))
+
+;; GET /device: either the place to type a code, or (when the code is
+;; already known from verification_uri_complete) the approval screen.
+(define (handle-device-get ctx params)
+  (define user-code (or (form-ref params "user_code") ""))
+  (cond
+    [(string=? (string-trim user-code) "")
+     (h:device-code-page-response)]
+    [else
+     (define row (f:device-lookup-user-code (context-store ctx) user-code))
+     (cond
+       [(not row) (h:device-code-page-response #:error 'unknown-code)]
+       [(not (eq? (st:device-code-status row) 'pending))
+        (h:device-code-page-response #:error 'closed)]
+       [else
+        (h:device-approve-page-response
+         (string-trim user-code)
+         (st:device-code-client-id row)
+         (st:device-code-scope row))])]))
+
+;; POST /device: intent=check reads the typed code, intent=send mails a
+;; login code, intent=approve/deny decides the grant.
+(define (handle-device-post ctx params)
+  (define store (context-store ctx))
+  (define user-code (or (form-ref params "user_code") ""))
+  (define intent (or (form-ref params "intent") "check"))
+  (define (ref key) (form-ref params key))
+  (cond
+    [(string=? intent "check")
+     (define row (f:device-lookup-user-code store user-code))
+     (cond
+       [(not row) (h:device-code-page-response #:error 'unknown-code)]
+       [(not (eq? (st:device-code-status row) 'pending))
+        (h:device-code-page-response #:error 'closed)]
+       [else
+        (h:device-approve-page-response
+         (string-trim user-code)
+         (st:device-code-client-id row)
+         (st:device-code-scope row))])]
+    [(string=? intent "send")
+     ;; A mail failure is an ordinary bad turn here too: fixed text, no
+     ;; internals, and the same screen can retry.
+     (define outcome
+       (with-handlers ([exn:fail?
+                        (lambda (e)
+                          (log-signet "device code mail failed: ~a"
+                                      (exn-message e))
+                          'send-failed)])
+         (f:request-login-code! store (context-sender ctx) (or (ref "email") "")
+                                #:send (context-send ctx))
+         'code-sent))
+     (define row (f:device-lookup-user-code store user-code))
+     (if row
+         (h:device-approve-page-response
+          (string-trim user-code)
+          (st:device-code-client-id row)
+          (st:device-code-scope row)
+          #:error outcome)
+         (h:device-code-page-response #:error outcome))]
+    [else
+     (define result
+       (f:device-approve! store user-code (or (ref "email") "")
+                          (ref "password") (ref "code")
+                          #:approve? (string=? intent "approve")))
+     (cond
+       [(eq? result 'approved) (h:device-result-response #t)]
+       [(eq? result 'denied) (h:device-result-response #f)]
+       [(eq? result 'unknown-code) (h:device-code-page-response #:error 'unknown-code)]
+       [(eq? result 'closed) (h:device-code-page-response #:error 'closed)]
+       [(eq? result 'expired) (h:device-code-page-response #:error 'expired)]
+       [(eq? result 'code-sent) (h:device-code-page-response #:error 'code-sent)]
+       [else
+        ;; A credential that did not pass keeps the person on the approval
+        ;; screen for the same code, with a fixed-vocabulary line.
+        (define row (f:device-lookup-user-code store user-code))
+        (if row
+            (h:device-approve-page-response
+             (string-trim user-code)
+             (st:device-code-client-id row)
+             (st:device-code-scope row)
+             #:error result)
+            (h:device-code-page-response #:error 'unknown-code))])]))
 
 ;; POST /introspect (RFC 7662) and POST /revoke (RFC 7009).
 (define (handle-introspect ctx params basic-header)
@@ -817,6 +929,16 @@
     [(equal? segments '("admin" "logout"))
      (handle-admin-logout ctx
                           #:cookie (request-header-value req #"Cookie"))]
+    [(equal? segments '("device"))
+     (if (bytes=? (request-method req) #"POST")
+         (handle-device-post ctx (bindings->params (request-bindings req)))
+         (handle-device-get ctx (bindings->params (request-bindings req))))]
+    [(equal? segments '("device_authorization"))
+     (if (bytes=? (request-method req) #"POST")
+         (handle-device-authorization
+          ctx (bindings->params (request-bindings req))
+          (request-header-value req #"Authorization"))
+         (method-not-allowed-response "device_authorization"))]
     [(equal? segments '("token"))
      (if (bytes=? (request-method req) #"POST")
          (handle-token ctx (bindings->params (request-bindings req))
