@@ -514,18 +514,20 @@
 
 ;; --- token exchange ---------------------------------------------------
 
-;; Two grants share the door: authorization_code (RFC 6749 4.1.3) and
-;; refresh_token (section 6). Both bind the presented credential to the
-;; authenticated client before anything else is believed.
+;; Three grants share the door: authorization_code (RFC 6749 4.1.3),
+;; refresh_token (section 6) and client_credentials (section 4.4). Each one
+;; binds the presented credential to the authenticated client before
+;; anything else is believed.
 (define (token-exchange! st ring issuer client-id client-secret params
                          #:now [now (current-seconds)])
   (define (failure status error description)
     (oauth-failure status error description))
   (define grant (or (param-ref params "grant_type") ""))
   (cond
-    [(not (member grant '("authorization_code" "refresh_token")))
+    [(not (member grant '("authorization_code" "refresh_token"
+                          "client_credentials")))
      (failure 400 "unsupported_grant_type"
-              "supported grant types: authorization_code, refresh_token")]
+              "supported grant types: authorization_code, refresh_token, client_credentials")]
     [else
      (define client (client-authenticate st client-id client-secret))
      (cond
@@ -537,6 +539,8 @@
        [(eq? client 'bad-secret)
         (store:store-audit-add! st "token-bad-client-auth" #f client-id)
         (failure 401 "invalid_client" "client authentication failed")]
+       [(string=? grant "client_credentials")
+        (redeem-client-credentials st client params #:now now #:failure failure)]
        [(string=? grant "refresh_token")
         (redeem-refresh-token st ring issuer client client-id params
                               #:now now #:failure failure)]
@@ -545,6 +549,43 @@
                      #:confidential? (and (store:client-secret-hash client) #t)
                      #:now now
                      #:failure failure)])]))
+
+;; RFC 6749 section 4.4: no resource owner, so no refresh token and no ID
+;; token — the client is asking on its own behalf. Two bounds hold the
+;; grant: the client must be confidential (a public client cannot keep a
+;; secret, so it cannot be trusted to speak for itself), and the requested
+;; scope must sit inside the allowlist an operator registered for it. That
+;; second bound is what stops a machine caller from minting itself
+;; `offline_access` or a scope another product reserved.
+(define (redeem-client-credentials st client params #:now now #:failure failure)
+  (define client-id (store:client-id client))
+  (define requested (param-ref params "scope"))
+  (define allowed (string-split (store:client-scope client) " "))
+  (define (inside? s) (and (member s allowed) #t))
+  (cond
+    [(not (store:client-secret-hash client))
+     (store:store-audit-add! st "token-client-credentials-public" #f client-id)
+     (failure 401 "invalid_client"
+              "client_credentials requires a confidential client")]
+    [else
+     (define asked (if (non-empty-string? requested)
+                       (string-split requested " ")
+                       allowed))
+     (define unknown
+       (for/list ([s (in-list asked)] #:unless (inside? s)) s))
+     (cond
+       [(pair? unknown)
+        (store:store-audit-add! st "token-client-credentials-scope" #f client-id)
+        (failure 400 "invalid_scope"
+                 "requested scope exceeds what this client may ask for")]
+       [else
+        (define scope (string-join asked " "))
+        (define access-token
+          (issue-access-token st #f client-id scope now))
+        (store:store-audit-add! st "token-client-credentials" #f client-id)
+        ;; No refresh half: a machine can simply ask again, and a
+        ;; long-lived credential with nobody to sign it out is a liability.
+        (token-success #f access-token access-token-ttl-seconds scope #f)])]))
 
 ;; A refresh token rotates on every use: the old value dies with the
 ;; request that spent it and the response carries its successor. A spent
@@ -749,10 +790,15 @@
        [(not (string=? (store:access-token-client-id row) client-id))
         (hasheq 'active #f)]
        [else
+        (define account-id (store:access-token-account-id row))
         (hasheq 'active #t
                 'token_type "Bearer"
                 'client_id (store:access-token-client-id row)
-                'sub (number->string (store:access-token-account-id row))
+                ;; A client-credentials token speaks for the client, so its
+                ;; subject is the client id (RFC 9068 section 2.2).
+                'sub (if account-id
+                         (number->string account-id)
+                         (store:access-token-client-id row))
                 'scope (store:access-token-scope row)
                 'exp (store:access-token-expires-at row))])]))
 
@@ -778,14 +824,17 @@
 ;; --- userinfo ---------------------------------------------------------
 
 ;; Bearer surface: the hash lookup is the only trust decision; the
-;; account row supplies the claims.
+;; account row supplies the claims. A client-credentials token has no
+;; account, so it answers nothing — userinfo is the user's own claim set,
+;; and a machine has no email to report.
 (define (userinfo st token #:now [now (current-seconds)])
   (define row
     (and (non-empty-string? token)
          (store:store-access-token-lookup st (codes:sha256-hex token) now)))
+  (define account-id
+    (and row (store:access-token-account-id row)))
   (define account
-    (and row (store:store-account-by-id st
-                                        (store:access-token-account-id row))))
+    (and account-id (store:store-account-by-id st account-id)))
   (and account
        (hasheq 'sub (number->string (store:account-id account))
                'email (store:account-email account)

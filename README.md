@@ -7,23 +7,24 @@ EdDSA-signed ID tokens) is what relying parties see. Consumers use
 [oidc-client](https://github.com/turlamai-labs/oidc-client); token
 signing and verification come from [jose](https://github.com/turlamai-labs/jose).
 
-Status: v0.4 — password hashing (PBKDF2-HMAC-SHA256, OWASP
+Status: v0.5 — password hashing (PBKDF2-HMAC-SHA256, OWASP
 parameters), SQLite store (accounts, single-use email codes, login
-throttling, audit, OIDC clients, authorization codes, access tokens,
-refresh-token families), verification-code lifecycle with send
-throttling, an injectable Resend SMTP mailer, Ed25519 keyring with
-rotation, ID-token issuance, and the full code-flow surface:
+throttling, audit, OIDC clients with a scope allowlist, authorization
+codes, access tokens, refresh-token families), verification-code
+lifecycle with send throttling, an injectable Resend SMTP mailer, Ed25519
+keyring with rotation, ID-token issuance, and the full code-flow surface:
 authorize-request validation (the RFC 6749 4.1.2.1 redirect-trust
 ladder), a signed login form (password or one-time code), PKCE S256
 redemption (RFC 7636), client authentication (public + PKCE, or
 client_secret), refresh-token rotation with reuse detection (RFC 6749
-section 6), userinfo bearer lookup, token introspection (RFC 7662) and
-revocation (RFC 7009), and the discovery/JWKS/error HTTP documents,
-plus the two surfaces past login: a self-service page (password reset
-by mailed code, the recent-login list behind a signed mail link,
-sign-out-everywhere) and a web admin console (password + mailbox code,
-server-side sessions). 493 behavior checks; vectors for PBKDF2, RFC
-7636 appendix B, and the jose/oidc-client interop loops.
+section 6), client-credentials tokens for machine callers (section 4.4),
+userinfo bearer lookup, token introspection (RFC 7662) and revocation
+(RFC 7009), and the discovery/JWKS/error HTTP documents, plus the two
+surfaces past login: a self-service page (password reset by mailed code,
+the recent-login list behind a signed mail link, sign-out-everywhere) and
+a web admin console (password + mailbox code, server-side sessions). 528
+behavior checks; vectors for PBKDF2, RFC 7636 appendix B, and the
+jose/oidc-client interop loops.
 
 Known cost: pure-Racket PBKDF2 at the 600k default runs ~13.5 s
 per verify (issue #1). Where libcrypto binds, the same KDF runs
@@ -128,6 +129,30 @@ curl -s -u "$CLIENT_ID:$CLIENT_SECRET" -d token=$ACCESS_TOKEN \
 - Both endpoints take HTTP Basic client authentication (advertised in
   discovery as `introspection_endpoint_auth_methods_supported`), and their
   responses carry `Cache-Control: no-store` — as do token responses.
+
+## Machine callers
+
+A service that needs to call another service asks for a token as itself:
+
+```bash
+curl -s -u "$CLIENT_ID:$CLIENT_SECRET" -d grant_type=client_credentials \
+  -d scope="openid email" https://id.example.com/token
+# {"access_token":"...","token_type":"Bearer","expires_in":3600,
+#  "scope":"openid email"}
+```
+
+- `scope` is bounded by the client's registered allowlist
+  (`signetctl add-client ... --scope="openid email"`), not by what the
+  caller asks for: a service cannot widen itself into another product's
+  scopes, and `offline_access` is out of reach for a machine. Asking for
+  anything outside the allowlist is `invalid_scope` and issues nothing.
+- The grant requires a confidential client; a public client has no secret
+  to authenticate with, so it cannot speak for itself.
+- No refresh token and no ID token: a machine can simply ask again, and a
+  long-lived credential with nobody to sign it out is a liability.
+- The token is a real bearer for introspection — `sub` is the client id
+  (RFC 9068 §2.2) — but `userinfo` says nothing about it: there is no user
+  behind it, and the endpoint must not invent one.
 
 ## RP-initiated logout
 

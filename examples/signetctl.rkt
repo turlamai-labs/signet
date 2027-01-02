@@ -20,7 +20,7 @@
 ;;   list-accounts
 ;;   issue-code <email> <signup|reset|login> [--print]
 ;; Clients
-;;   add-client <id> <secret-or--> <redirect-uri> ...
+;;   add-client <id> <secret-or--> <redirect-uri> ... [--scope="a b"]
 ;;   list-clients
 ;; Keys
 ;;   rotate-keyring
@@ -108,23 +108,27 @@
    (case (string->symbol action)
      ;; --- accounts ----------------------------------------------------
      [(add-client)
-      ;; add-client <id> <secret-or-minus> <redirect-uri> ...
+      ;; add-client <id> <secret-or-minus> <redirect-uri> ... [--scope="a b"]
       ;; ("-" registers a public client: PKCE mandatory at the endpoint)
+      ;; --scope is the allowlist; a machine caller can only ask within it.
       (need 3)
       (define id (first pos))
       (define secret (second pos))
       (define uris (rest (rest pos)))
+      (define allowed (or (flag-value flg "--scope") "openid"))
       (store-client-add! st id uris
-                         #:secret (and (not (string=? secret "-")) secret))
+                         #:secret (and (not (string=? secret "-")) secret)
+                         #:scope allowed)
       (store-audit-add! st "admin-add-client" #f id)
-      (printf "client ~a added (~a redirect uri~a)~n"
-              id (length uris) (if (= 1 (length uris)) "" "s"))]
+      (printf "client ~a added (~a redirect uri~a, scope ~a)~n"
+              id (length uris) (if (= 1 (length uris)) "" "s") allowed)]
      [(list-clients)
-      (printf "~a\t~a\t~a~n" "client_id" "secret" "redirect_uris")
+      (printf "~a\t~a\t~a\t~a~n" "client_id" "secret" "scope" "redirect_uris")
       (for ([c (in-list (store-client-list st))])
-        (printf "~a\t~a\t~a~n"
+        (printf "~a\t~a\t~a\t~a~n"
                 (client-id c)
                 (if (client-secret-hash c) "hashed" "public")
+                (client-scope c)
                 (string-join (client-redirect-uris c) " ")))]
      [(add-account)
       (need 1)

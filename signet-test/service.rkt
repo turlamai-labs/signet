@@ -298,8 +298,12 @@
 (check-equal?
  (response-code
   (svc:handle-token
-   ctx1 `(("grant_type" . "client_credentials")) #f))
+   ctx1 `(("grant_type" . "password")) #f))
  400)
+(check-equal?
+ (hash-ref (json-of (svc:handle-token ctx1 `(("grant_type" . "password")) #f))
+           'error)
+ "unsupported_grant_type")
 
 ;; Confidential client through the Basic header, no PKCE.
 (st:store-client-add! (svc:context-store ctx1) "conf-app"

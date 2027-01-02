@@ -84,7 +84,9 @@
    (-> audit-event? (or/c exact-nonnegative-integer? #f))]
   [audit-event-detail (-> audit-event? (or/c string? #f))]
   [store-client-add!
-   (->* (store? string? (listof string?)) (#:secret (or/c string? #f)) void?)]
+   (->* (store? string? (listof string?))
+        (#:secret (or/c string? #f) #:scope string?)
+        void?)]
   [store-client-list (-> store? (listof client?))]
   [store-client-lookup
    (-> store? string? (or/c client? #f))]
@@ -92,6 +94,7 @@
   [client-id (-> client? string?)]
   [client-redirect-uris (-> client? (listof string?))]
   [client-secret-hash (-> client? (or/c string? #f))]
+  [client-scope (-> client? string?)]
   [store-auth-code-add!
    (-> store? exact-nonnegative-integer? string? string? string?
        (or/c string? #f) string? string? exact-nonnegative-integer?
@@ -100,7 +103,7 @@
    (-> store? string? string? exact-nonnegative-integer?
        (or/c auth-code? #f))]
   [store-access-token-add!
-   (-> store? string? exact-nonnegative-integer? string? string?
+   (-> store? string? (or/c exact-nonnegative-integer? #f) string? string?
        exact-nonnegative-integer? void?)]
   [store-access-token-lookup
    (-> store? string? exact-nonnegative-integer? (or/c access-token? #f))]
@@ -119,7 +122,8 @@
    (-> store? (listof (cons/c string? exact-nonnegative-integer?)))]
   [store-signing-key-retire! (-> store? string? void?)]
   [access-token? (-> any/c boolean?)]
-  [access-token-account-id (-> access-token? exact-nonnegative-integer?)]
+  [access-token-account-id
+   (-> access-token? (or/c exact-nonnegative-integer? #f))]
   [access-token-client-id (-> access-token? string?)]
   [access-token-scope (-> access-token? string?)]
   [access-token-expires-at (-> access-token? exact-nonnegative-integer?)]
@@ -283,9 +287,29 @@
     "CREATE INDEX IF NOT EXISTS refresh_token_family ON refresh_token(family_id)"
     "CREATE INDEX IF NOT EXISTS refresh_token_account ON refresh_token(account_id)"))
 
+;; Schema v6 makes room for machine-to-machine callers. A client-credentials
+;; token has no resource owner, so `account_id` must be nullable — SQLite
+;; cannot relax a column in place, so the table is rebuilt once. And a client
+;; now declares the scopes it may ask for, which is what keeps an M2M caller
+;; from minting itself `offline_access`.
+(define schema-v6
+  '("INSERT OR IGNORE INTO schema_version (version) VALUES (6)"
+    "CREATE TABLE IF NOT EXISTS access_token_v6 (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       token_hash TEXT NOT NULL UNIQUE,
+       account_id INTEGER REFERENCES account(id),
+       client_id TEXT NOT NULL,
+       scope TEXT NOT NULL,
+       expires_at INTEGER NOT NULL,
+       created_at INTEGER NOT NULL)"
+    "CREATE INDEX IF NOT EXISTS access_token_hash_v6 ON access_token_v6(token_hash)"))
+
 (struct store (db sema))
 (struct account (id email email-verified password-hash disabled admin))
-(struct client (id redirect-uris secret-hash))
+;; `scope` is the allowlist this client may ask for: a user-facing client
+;; asks within what its product shows, and a machine caller cannot mint
+;; itself anything wider than what an operator registered.
+(struct client (id redirect-uris secret-hash scope))
 (struct auth-code (account-id redirect-uri scope nonce challenge method auth-time))
 (struct access-token (account-id client-id scope expires-at))
 ;; One row per refresh token ever issued. `family_id` ties every rotation
@@ -336,9 +360,38 @@
     (query-exec db stmt))
   (for ([stmt (in-list schema-v5)])
     (query-exec db stmt))
+  ;; v6: the client scope allowlist is additive; existing clients keep the
+  ;; one scope they could already obtain.
+  (unless (member "scope"
+                  (for/list ([col (in-list
+                                   (query-rows db "PRAGMA table_info(client)"))])
+                    (vector-ref col 1)))
+    (query-exec db "ALTER TABLE client ADD COLUMN scope TEXT NOT NULL DEFAULT 'openid'"))
+  (for ([stmt (in-list schema-v6)])
+    (query-exec db stmt))
+  ;; v6: access tokens lose their NOT NULL on account_id. Rebuilding is the
+  ;; only way in SQLite; the copy preserves ids so nothing else has to
+  ;; renumber. A database already at v6 leaves the new table empty, so the
+  ;; copy is skipped by the emptiness check.
+  (define account-notnull?
+    (for/or ([col (in-list (query-rows db "PRAGMA table_info(access_token)"))])
+      (and (equal? (vector-ref col 1) "account_id")
+           (= 1 (vector-ref col 3)))))
+  (when account-notnull?
+    (query-exec db "INSERT INTO access_token_v6 (id, token_hash, account_id,
+                                                client_id, scope, expires_at, created_at)
+                    SELECT id, token_hash, account_id, client_id, scope,
+                           expires_at, created_at FROM access_token")
+    (query-exec db "DROP TABLE access_token")
+    (query-exec db "ALTER TABLE access_token_v6 RENAME TO access_token")
+    (query-exec db "CREATE INDEX IF NOT EXISTS access_token_hash ON access_token(token_hash)"))
+  ;; Whatever the path above took, the staging table does not outlive this
+  ;; open: at v6 it is dropped empty, after a rebuild it has been renamed.
+  (query-exec db "DROP INDEX IF EXISTS access_token_hash_v6")
+  (query-exec db "DROP TABLE IF EXISTS access_token_v6")
   (define version
     (query-value db "SELECT MAX(version) FROM schema_version"))
-  (unless (= version 5)
+  (unless (= version 6)
     (error 'open-store! "unsupported store schema version ~a" version))
   (store db (make-semaphore 1)))
 
@@ -540,11 +593,13 @@
 
 ;; Confidential clients carry a server-generated high-entropy secret;
 ;; only its sha256 hex rests here (no salt needed at that entropy).
-(define (store-client-add! st client-id redirect-uris #:secret [secret #f])
-  (exec st "INSERT INTO client (client_id, redirect_uris, client_secret_hash)
-            VALUES (?, ?, ?)"
+(define (store-client-add! st client-id redirect-uris #:secret [secret #f]
+                           #:scope [scope "openid"])
+  (exec st "INSERT INTO client (client_id, redirect_uris, client_secret_hash, scope)
+            VALUES (?, ?, ?, ?)"
         client-id (string-join redirect-uris " ")
-        (or (and secret (client-secret->hash secret)) sql-null)))
+        (or (and secret (client-secret->hash secret)) sql-null)
+        scope))
 
 (define (client-secret->hash secret)
   (apply string-append
@@ -554,7 +609,7 @@
 
 (define (store-client-lookup st client-id)
   (define row
-    (one st "SELECT client_id, redirect_uris, client_secret_hash
+    (one st "SELECT client_id, redirect_uris, client_secret_hash, scope
               FROM client WHERE client_id = ?"
          client-id))
   (and row
@@ -562,7 +617,8 @@
                (string-split (vector-ref row 1) " ")
                (if (sql-null? (vector-ref row 2))
                    #f
-                   (vector-ref row 2)))))
+                   (vector-ref row 2))
+               (vector-ref row 3))))
 
 ;; Every registered relying party, in client-id order. Secrets are hashed
 ;; at rest, so a listing can only report whether one exists.
@@ -572,11 +628,12 @@
                     st
                     (lambda ()
                       (query-rows (store-db st)
-                                  "SELECT client_id, redirect_uris, client_secret_hash
+                                  "SELECT client_id, redirect_uris, client_secret_hash, scope
                                      FROM client ORDER BY client_id"))))])
     (client (vector-ref row 0)
             (string-split (vector-ref row 1) " ")
-            (if (sql-null? (vector-ref row 2)) #f (vector-ref row 2)))))
+            (if (sql-null? (vector-ref row 2)) #f (vector-ref row 2))
+            (vector-ref row 3))))
 
 ;; --- authorization codes ---------------------------------------------
 
@@ -628,19 +685,27 @@
 
 ;; --- access tokens ----------------------------------------------------
 
+;; `account-id` is #f for a client-credentials token: the caller is the
+;; resource owner, so there is no user row to point at.
 (define (store-access-token-add! st token-hash account-id client-id scope
                                 expires-at)
   (exec st "INSERT INTO access_token (token_hash, account_id, client_id,
                                       scope, expires_at, created_at)
             VALUES (?, ?, ?, ?, ?, ?)"
-        token-hash account-id client-id scope expires-at (current-seconds)))
+        token-hash (or account-id sql-null) client-id scope expires-at
+        (current-seconds)))
+
+;; SQLite hands a NULL back as sql-null; callers compare against #f for "no
+;; user behind this token".
+(define (column->maybe v)
+  (if (sql-null? v) #f v))
 
 (define (store-access-token-lookup st token-hash now)
   (define row
     (one st "SELECT account_id, client_id, scope, expires_at FROM access_token
               WHERE token_hash = ? AND expires_at > ?"
          token-hash now))
-  (and row (access-token (vector-ref row 0)
+  (and row (access-token (column->maybe (vector-ref row 0))
                          (vector-ref row 1)
                          (vector-ref row 2)
                          (vector-ref row 3))))
