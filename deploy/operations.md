@@ -73,7 +73,7 @@ sudo -u signet racket /opt/signet/examples/signetctl.rkt "$SIGNET_DB" add-accoun
 | 临时停用 | `disable <email>` / `enable <email>` |
 | 删除账号 | `delete-account <email> --yes` |
 | 给用户发登录码 | `issue-code <email> login`（`--print` 只打印不发信） |
-| 看/加客户端 | `list-clients` / `add-client <id> <secret-or--> <uri> ...` |
+| 看/加客户端 | `list-clients` / `add-client <id> <secret-or--> <uri> ...`（也可在 `/admin` 做增删与轮换） |
 | 看/转签名密钥 | `list-keys` / `rotate-keyring` / `retire-key <kid> --yes` |
 | 查审计 | `audit-query [--kind=K] [--email=E] [--limit=N]`（CSV） |
 
@@ -176,8 +176,10 @@ racket -e '(require signet/password) (displayln (libcrypto-pbkdf2-available?))'
 
 - 登录要密码 + 邮件码两项，且账号必须 `is_admin`、未禁用；失败一律同形，只有审计行区分（`admin-login-ok` / `admin-login-fail` / `admin-login-throttled`）。
 - 会话落在 `admin_session` 表（只存令牌的 sha256），12 小时绝对过期，Cookie `signet_admin` 限 `/admin`、`HttpOnly`、`SameSite=Strict`，issuer 为 https 时加 `Secure`。每次表单 POST 带会话内 `csrf`。
-- 后台只做禁用 / 启用 / 删除和目标账号勾选，连带审计 `admin-disable` / `admin-enable` / `admin-delete-account`；管理员不能禁用或删除自己。加账号、改邮箱、发码、轮换密钥仍然只在 CLI。
-- `is_admin` 只能由 CLI 设置：`set-admin <email> on|off`（审计 `admin-grant` / `admin-revoke`）。后台没有任何路径能授予该标记；把某人的 `is_admin` 撤掉或 `disable` 之后，其会话在下一次请求即失效。
+- 后台能做账号的禁用 / 启用 / 删除，和客户端的**新增 / 轮换密钥 / 删除**，连带审计 `admin-disable` / `admin-enable` / `admin-delete-account` / `admin-client-add` / `admin-client-rotate` / `admin-client-delete`；管理员不能禁用或删除自己。加账号、改邮箱、发码仍然只在 CLI。
+- 新增或轮换出来的 client secret 只在**返回它的那一页显示一次**，库里只留 sha256；刷新后台页面也看不到明文。丢了就再轮换一次，别把来源不明的副本存到别处。
+- 删除客户端会一并删掉它的授权码与访问令牌、撤销它的 refresh 族（行保留为已撤销，后续重放仍会触发族检测）。所以下线一个产品不需要等令牌自然过期。
+- 后台可以在表单里改客户端的 scope allowlist：授权码流程只能申请其中的子集，`client_credentials` 不能超出它。空 allowlist 和「无 redirect_uri 的 public 客户端」会被表单直接拒掉，因为那样的客户端永远跑不完一轮。`is_admin` 只能由 CLI 设置：`set-admin <email> on|off`（审计 `admin-grant` / `admin-revoke`）。后台没有任何路径能授予该标记；把某人的 `is_admin` 撤掉或 `disable` 之后，其会话在下一次请求即失效。
 - 后台没有单独的域名或端口；它与 OIDC 端点同源。若将来要放到单独子域，反向代理层加一条 host 规则即可，服务本身不需要改。
 
 管理员锁死时（忘记密码 / 丢邮箱）的恢复路径：SSH 到机器，`signetctl <db> set-password <email> <新密码>`，再 `issue-code <email> login --print` 拿到验证码登录后台；`set-admin <email> off` 可随时收回后台权限。
